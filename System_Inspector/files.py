@@ -111,6 +111,7 @@ def scan_downloads_junk(days_old_threshold=30):
     if not os.path.exists(downloads_dir):
         return {
             "total_bytes": 0,
+            "total_size_mb": 0.0,
             "installers": [],
             "archives": [],
             "old_files": []
