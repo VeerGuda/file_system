@@ -9,10 +9,15 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 ALLOWED_ACTION_TYPES = frozenset({
-    "trash_file",
+    "move_to_trash",
     "quarantine_file",
     "clear_cache",
-    "disable_startup_item",
+    "native_cleanup",
+    "disable_startup",
+    "offload",
+    "archive",
+    "open_native_management",
+    "review",
 })
 
 VALID_RISK_LEVELS = frozenset({"low", "medium", "high"})

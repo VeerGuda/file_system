@@ -21,7 +21,7 @@ from Actions import models as action_models
 def _make_action(**overrides) -> ProposedAction:
     base = {
         "id": "act-001",
-        "action_type": "trash_file",
+        "action_type": "move_to_trash",
         "target": "/Users/test/Downloads/old_installer.dmg",
         "source_recommendation_id": "rec-001",
     }
@@ -50,14 +50,23 @@ def test_package_exports():
     assert Actions.ActionResult is action_models.ActionResult
 
 
+EXPECTED_ALLOWED_ACTION_TYPES = frozenset({
+    "move_to_trash",
+    "quarantine_file",
+    "clear_cache",
+    "native_cleanup",
+    "disable_startup",
+    "offload",
+    "archive",
+    "open_native_management",
+    "review",
+})
+
+
 def test_constants_exact_values_and_immutable():
     assert isinstance(ALLOWED_ACTION_TYPES, frozenset)
-    assert ALLOWED_ACTION_TYPES == frozenset({
-        "trash_file",
-        "quarantine_file",
-        "clear_cache",
-        "disable_startup_item",
-    })
+    assert len(ALLOWED_ACTION_TYPES) == 9
+    assert ALLOWED_ACTION_TYPES == EXPECTED_ALLOWED_ACTION_TYPES
     assert isinstance(VALID_RISK_LEVELS, frozenset)
     assert VALID_RISK_LEVELS == frozenset({"low", "medium", "high"})
 
@@ -69,7 +78,7 @@ def test_constants_exact_values_and_immutable():
 
 @pytest.mark.parametrize(
     "action_type",
-    ["trash_file", "quarantine_file", "clear_cache", "disable_startup_item"],
+    sorted(EXPECTED_ALLOWED_ACTION_TYPES),
 )
 def test_proposed_action_valid_action_types(action_type):
     action = _make_action(action_type=action_type)
@@ -89,7 +98,7 @@ def test_proposed_action_valid_risk_levels(risk):
 
 def test_proposed_action_explicit_optional_fields():
     action = _make_action(
-        action_type="disable_startup_item",
+        action_type="disable_startup",
         risk="medium",
         reversible=True,
         requires_admin=True,
@@ -112,12 +121,19 @@ def test_proposed_action_explicit_optional_fields():
         "delete_file",
         "permanent_delete",
         "rm_rf",
+        "unlink",
+        "shred",
         "run_command",
         "exec_shell",
+        "shell",
+        "sudo",
         "uninstall_app",
+        # Legacy names removed in taxonomy update
+        "trash_file",
+        "disable_startup_item",
         "",
         "   ",
-        "TRASH_FILE",
+        "MOVE_TO_TRASH",
         None,
         123,
     ],
@@ -212,7 +228,7 @@ def test_proposed_action_to_dict_defensive_copy():
 def test_proposed_action_from_dict_defensive_copy():
     raw = {
         "id": "act-copy",
-        "action_type": "trash_file",
+        "action_type": "move_to_trash",
         "target": "/tmp/a.log",
         "source_recommendation_id": "rec-1",
         "metadata": {"k": "v"},
@@ -235,7 +251,7 @@ def test_proposed_action_from_dict_rejects_non_dict(bad_input):
 def test_proposed_action_from_dict_missing_required_key(missing_key):
     data = {
         "id": "act-1",
-        "action_type": "trash_file",
+        "action_type": "move_to_trash",
         "target": "/tmp/x",
         "source_recommendation_id": "rec-1",
     }
@@ -261,7 +277,7 @@ def test_proposed_action_from_dict_rejects_invalid_values():
 
     bad_meta = {
         "id": "act-bad-meta",
-        "action_type": "trash_file",
+        "action_type": "move_to_trash",
         "target": "/tmp/x",
         "source_recommendation_id": "rec-1",
         "metadata": ["not", "a", "dict"],
@@ -314,7 +330,7 @@ def test_action_result_defaults_and_to_dict():
         success=True,
         dry_run=True,
         action_id="act-001",
-        action_type="trash_file",
+        action_type="move_to_trash",
         target="/Users/test/Downloads/old.dmg",
         message="Dry run: would move file to Trash",
     )
@@ -322,7 +338,7 @@ def test_action_result_defaults_and_to_dict():
         "success": True,
         "dry_run": True,
         "action_id": "act-001",
-        "action_type": "trash_file",
+        "action_type": "move_to_trash",
         "target": "/Users/test/Downloads/old.dmg",
         "message": "Dry run: would move file to Trash",
         "original_path": None,
