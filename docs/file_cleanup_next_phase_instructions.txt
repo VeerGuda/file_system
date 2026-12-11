@@ -1,0 +1,901 @@
+# File Cleanup Project — Next Development Phase
+
+## Context
+
+The System Inspector is complete.
+
+It already provides structured information about:
+
+- System-level CPU, memory, disk usage, and uptime.
+- Running processes.
+- Top CPU and memory consumers.
+- Grouped applications.
+- Application type classification.
+- Parent/child process relationships.
+- Process trees and subtrees.
+
+The next phase should build on top of that information instead of adding more process-monitoring features.
+
+The goal of this phase is to move from:
+
+```text
+"What is running?"
+```
+
+to:
+
+```text
+"Why is it running?"
+"What software is installed?"
+"What is taking up space?"
+"What looks unnecessary or suspicious?"
+"What can safely be cleaned?"
+```
+
+Do NOT implement automatic destructive cleanup yet. This phase should remain primarily read-only and diagnostic.
+
+---
+
+# 1. Target Architecture
+
+Expand the codebase toward:
+
+```text
+file_cleanup/
+│
+├── System_Inspector/
+│   ├── system_stats.py
+│   ├── processes.py
+│   ├── startup.py
+│   ├── software.py
+│   └── files.py
+│
+├── Analysis/
+│   ├── performance.py
+│   ├── cleanup.py
+│   └── security.py
+│
+├── models/
+│   ├── snapshot.py
+│   └── recommendation.py
+│
+└── main.py
+```
+
+Do not over-engineer classes yet. Prefer simple functions returning dictionaries and lists, consistent with the existing codebase.
+
+---
+
+# 2. Immediate Next Module: startup.py
+
+## Goal
+
+Determine which programs are configured to start automatically and where that startup behavior comes from.
+
+This answers:
+
+```text
+"Why is this program running after I boot my computer?"
+```
+
+For macOS, inspect:
+
+```text
+~/Library/LaunchAgents
+/Library/LaunchAgents
+/Library/LaunchDaemons
+```
+
+Later, Windows will use different collectors, but the returned data should follow the same general structure.
+
+## 2.1 Discover Startup Files
+
+Create:
+
+```python
+get_startup_entries()
+```
+
+It should scan the startup locations and return a list of dictionaries.
+
+Example:
+
+```python
+[
+    {
+        "path": "/Library/LaunchAgents/com.example.agent.plist",
+        "source": "launch_agent",
+        "scope": "system"
+    }
+]
+```
+
+Possible `source` values:
+
+```text
+launch_agent
+launch_daemon
+```
+
+Possible `scope` values:
+
+```text
+user
+system
+```
+
+Do not print inside the collector. Return structured data only.
+
+## 2.2 Parse Startup PLIST Files
+
+Use Python's built-in:
+
+```python
+plistlib
+```
+
+Extract useful fields when available:
+
+```text
+Label
+Program
+ProgramArguments
+RunAtLoad
+KeepAlive
+WorkingDirectory
+```
+
+Normalize each entry:
+
+```python
+{
+    "label": "com.example.agent",
+    "path": "/Library/LaunchAgents/com.example.agent.plist",
+    "program": "/Applications/Example.app/Contents/MacOS/Example",
+    "arguments": [],
+    "run_at_load": True,
+    "keep_alive": False,
+    "scope": "system",
+    "source": "launch_agent"
+}
+```
+
+Missing fields should become `None` or an empty list where appropriate.
+
+Malformed or inaccessible plist files must not crash the scan.
+
+## 2.3 Connect Startup Entries to Running Processes
+
+Use the completed process collector.
+
+Create something like:
+
+```python
+match_startup_to_processes(startup_entries, processes)
+```
+
+Match where reasonable using:
+
+- Executable path.
+- Executable basename.
+- The first `ProgramArguments` value.
+- Application name when the match is clear.
+
+Add:
+
+```python
+"running": True,
+"matching_pids": [1234, 1235]
+```
+
+Do not assume every startup entry must currently be running.
+
+## 2.4 Startup Inspector Done Criteria
+
+Do not move on until it can:
+
+- Discover all accessible LaunchAgents and LaunchDaemons.
+- Parse their plist files.
+- Return normalized dictionaries.
+- Identify the executable when available.
+- Identify RunAtLoad and KeepAlive.
+- Distinguish user and system entries.
+- Match straightforward startup entries to running processes.
+- Handle malformed or inaccessible entries without crashing.
+
+---
+
+# 3. software.py
+
+## Goal
+
+Answer:
+
+```text
+"What software is installed on this machine?"
+```
+
+Initially scan:
+
+```text
+/Applications
+~/Applications
+```
+
+Do not recursively scan the entire filesystem for `.app` bundles yet.
+
+## 3.1 Discover Applications
+
+Create:
+
+```python
+get_installed_apps()
+```
+
+Return:
+
+```python
+[
+    {
+        "name": "Google Chrome",
+        "path": "/Applications/Google Chrome.app"
+    }
+]
+```
+
+## 3.2 Read Application Metadata
+
+macOS app bundles usually contain:
+
+```text
+Contents/Info.plist
+```
+
+Parse with `plistlib`.
+
+Useful fields:
+
+```text
+CFBundleName
+CFBundleDisplayName
+CFBundleIdentifier
+CFBundleShortVersionString
+CFBundleVersion
+CFBundleExecutable
+```
+
+Normalize to something like:
+
+```python
+{
+    "name": "Google Chrome",
+    "bundle_id": "com.google.Chrome",
+    "version": "...",
+    "path": "/Applications/Google Chrome.app",
+    "executable": "...",
+    "size_bytes": 0,
+    "type": "user_app"
+}
+```
+
+## 3.3 Application Size
+
+Create a reusable helper:
+
+```python
+get_directory_size(path)
+```
+
+Handle:
+
+- Permission errors.
+- Symbolic links.
+- Files disappearing during the scan.
+
+Do not crash because one path cannot be inspected.
+
+Store raw bytes internally. Convert to MB/GB only when displaying.
+
+## 3.4 Merge App Information
+
+Connect:
+
+```text
+installed software
+startup entries
+running applications
+```
+
+The project should begin thinking in terms of applications rather than isolated collectors.
+
+Example:
+
+```python
+{
+    "name": "Discord",
+    "installed": True,
+    "running": True,
+    "startup": True,
+    "cpu": 20.4,
+    "mem": 3.1,
+    "size_bytes": 123456789
+}
+```
+
+## 3.5 Software Inventory Done Criteria
+
+Do not move on until it can:
+
+- Discover apps in `/Applications` and `~/Applications`.
+- Read app metadata.
+- Return bundle name, ID, version, path, and executable.
+- Calculate application size.
+- Match installed apps to grouped running applications.
+- Identify whether an app has a startup entry.
+
+---
+
+# 4. files.py
+
+## Goal
+
+Answer:
+
+```text
+"What is consuming disk space?"
+"What old files might be worth reviewing?"
+```
+
+Remain read-only.
+
+## 4.1 Scan Selected Locations
+
+Start with:
+
+```text
+~/Downloads
+~/Desktop
+~/Documents
+```
+
+Make scan paths configurable.
+
+Potential later additions:
+
+```text
+~/Movies
+~/Pictures
+~/Library/Caches
+```
+
+Do not start by crawling `/`.
+
+## 4.2 File Metadata
+
+Create:
+
+```python
+scan_directory(path)
+```
+
+Each file should produce:
+
+```python
+{
+    "name": "old_installer.dmg",
+    "path": "...",
+    "size_bytes": 4200000000,
+    "extension": ".dmg",
+    "modified_time": 0,
+    "age_days": 0
+}
+```
+
+Useful fields:
+
+```text
+name
+path
+extension
+size
+modified time
+age
+```
+
+Do not read file contents yet.
+
+## 4.3 Large Files
+
+Create:
+
+```python
+largest_files(files, n)
+```
+
+Return top N largest files. Do not hard-code 10.
+
+## 4.4 Old Files
+
+Create:
+
+```python
+old_files(files, days)
+```
+
+Example:
+
+```text
+files not modified in > 730 days
+```
+
+Do not assume an old file is unnecessary. Mark it only as a review candidate.
+
+## 4.5 Installer Detection
+
+Identify common installer/archive types:
+
+```text
+.dmg
+.pkg
+.zip
+.tar
+.gz
+```
+
+Later Windows types:
+
+```text
+.exe
+.msi
+```
+
+Return a category such as:
+
+```python
+"category": "installer"
+```
+
+Do not delete anything.
+
+## 4.6 File Inspector Done Criteria
+
+Do not move on until it can:
+
+- Scan configurable directories.
+- Return structured file metadata.
+- Find top N largest files.
+- Find files older than N days.
+- Identify installer/archive files.
+- Handle inaccessible files safely.
+- Avoid symlink traversal loops.
+
+---
+
+# 5. Unified System Snapshot
+
+Once the collectors work, introduce:
+
+```text
+models/snapshot.py
+```
+
+One snapshot should represent one scan of the machine.
+
+A dictionary is fine initially:
+
+```python
+snapshot = {
+    "system": {...},
+    "processes": [...],
+    "applications": [...],
+    "startup_entries": [...],
+    "files": [...]
+}
+```
+
+Important rule:
+
+```text
+Collect once -> analyze many times
+```
+
+Do not repeatedly call OS commands inside every analysis function.
+
+---
+
+# 6. Analysis Layer
+
+Collectors answer:
+
+```text
+"What exists?"
+```
+
+The analysis layer answers:
+
+```text
+"What does it mean?"
+```
+
+---
+
+# 7. performance.py
+
+## Goal
+
+Identify likely reasons the machine is slow.
+
+Use only snapshot data.
+
+Possible first-pass signals:
+
+- High CPU usage.
+- High memory pressure indicators.
+- Very low available disk space.
+- Applications consuming unusually high CPU.
+- Applications consuming unusually high memory.
+- Large number of startup programs.
+- Long-running resource-heavy background applications.
+
+Return structured findings:
+
+```python
+{
+    "category": "performance",
+    "severity": "high",
+    "title": "Google Chrome is using significant memory",
+    "reason": "Chrome currently accounts for 28% of total memory usage.",
+    "related_app": "Google Chrome"
+}
+```
+
+Do not kill processes.
+
+---
+
+# 8. cleanup.py
+
+## Goal
+
+Identify things that may be worth removing or reviewing.
+
+Start with conservative rules such as:
+
+```text
+Large installer in Downloads older than 90 days
+Very large file not modified in multiple years
+Old installer/archive
+Large cache directory
+Large application with no obvious active use
+```
+
+Do not call something "safe to delete" unless certainty is extremely high.
+
+Prefer:
+
+```text
+review candidate
+cleanup candidate
+likely removable
+```
+
+Return structured recommendations only.
+
+---
+
+# 9. security.py
+
+## Goal
+
+Flag unusual conditions for investigation.
+
+Do not build an antivirus engine.
+
+Possible signals:
+
+- Startup entry points to an unusual path.
+- Executable launches from a temporary directory.
+- Unknown startup item.
+- App running from an unexpected location.
+- Startup entry references an executable that no longer exists.
+- Background program cannot be tied to a recognizable app.
+
+Possible future signals:
+
+- Code signing.
+- Publisher identity.
+- Hash reputation.
+- Microsoft Defender results on Windows.
+
+Never label something as malware based on one heuristic.
+
+Use language such as:
+
+```text
+unusual
+unknown
+worth investigating
+```
+
+---
+
+# 10. recommendation.py
+
+Standardize findings into one structure.
+
+Example:
+
+```python
+{
+    "id": "...",
+    "category": "cleanup",
+    "severity": "medium",
+    "title": "Old installer found",
+    "description": "...",
+    "reason": "...",
+    "target": "/Users/.../Downloads/old.dmg",
+    "action": None,
+    "reversible": True
+}
+```
+
+Categories:
+
+```text
+performance
+cleanup
+security
+startup
+```
+
+Severities:
+
+```text
+info
+low
+medium
+high
+```
+
+Do not implement destructive actions yet.
+
+---
+
+# 11. main.py
+
+Create one orchestration entry point after the collectors and analyzers are working.
+
+Conceptually:
+
+```python
+system = get_system_stats()
+processes = get_processes()
+startup = get_startup_entries()
+applications = get_installed_apps()
+files = scan_configured_directories()
+
+snapshot = build_snapshot(
+    system,
+    processes,
+    startup,
+    applications,
+    files
+)
+
+performance_findings = analyze_performance(snapshot)
+cleanup_findings = analyze_cleanup(snapshot)
+security_findings = analyze_security(snapshot)
+```
+
+`main.py` should coordinate modules, not contain large amounts of collector or analysis logic.
+
+---
+
+# 12. Engineering Rules
+
+## Rule 1: No destructive behavior yet
+
+Do NOT:
+
+```text
+delete files
+kill processes
+uninstall apps
+edit startup configuration
+move files
+disable daemons
+```
+
+## Rule 2: Keep OS collection separate from analysis
+
+Bad:
+
+```python
+def analyze_chrome():
+    subprocess.run(...)
+```
+
+Better:
+
+```python
+processes = get_processes()
+analyze_processes(processes)
+```
+
+Collectors talk to the OS. Analyzers consume Python data.
+
+## Rule 3: Return structured values
+
+Core functions should return:
+
+```text
+dict
+list
+int
+float
+bool
+None
+```
+
+Do not return preformatted terminal text from core logic.
+
+## Rule 4: Handle scan failures
+
+Expect:
+
+```text
+PermissionError
+FileNotFoundError
+broken symlinks
+files disappearing during scan
+malformed plist files
+```
+
+One failure should not terminate the entire scan.
+
+## Rule 5: Avoid symlink loops
+
+Filesystem traversal should not blindly follow symbolic links.
+
+## Rule 6: Keep raw values raw
+
+Internally store:
+
+```text
+bytes
+timestamps
+percentages as floats
+```
+
+Format them only at the presentation layer.
+
+## Rule 7: Avoid duplicate OS scans
+
+Reuse one snapshot rather than repeatedly collecting slightly different system states.
+
+---
+
+# 13. Recommended Implementation Order
+
+Implement in this order:
+
+```text
+1. startup.py
+   - discover plist startup entries
+   - parse plist metadata
+   - associate entries with processes
+
+2. software.py
+   - discover installed app bundles
+   - parse Info.plist
+   - calculate app size
+   - associate apps with processes/startup
+
+3. files.py
+   - scan selected user directories
+   - collect file metadata
+   - identify large/old/installers
+
+4. snapshot.py
+   - combine collector data into one machine snapshot
+
+5. performance.py
+   - explain likely slowdown causes
+
+6. cleanup.py
+   - produce cleanup/review candidates
+
+7. security.py
+   - produce unusual-condition findings
+
+8. recommendation.py
+   - standardize findings
+
+9. main.py
+   - run one complete diagnostic scan
+```
+
+Do not start the GUI yet.
+
+Do not start Windows support yet.
+
+Get the macOS diagnostic pipeline working correctly first.
+
+---
+
+# 14. End-of-Phase Output
+
+At the end of this phase, the application should conceptually be able to provide:
+
+```text
+SYSTEM HEALTH
+CPU: ...
+Memory: ...
+Disk: ...
+Uptime: ...
+
+TOP APPLICATIONS
+...
+
+STARTUP PROGRAMS
+...
+
+INSTALLED SOFTWARE
+...
+
+DISK SPACE
+Largest files:
+...
+
+Old files:
+...
+
+PERFORMANCE FINDINGS
+1. ...
+2. ...
+3. ...
+
+CLEANUP CANDIDATES
+1. ...
+2. ...
+
+SECURITY REVIEW
+1. ...
+```
+
+The terminal formatting is not the important part.
+
+The important part is that all sections come from structured, reusable Python data.
+
+---
+
+# 15. Long-Term Direction
+
+After this phase is complete, the architecture should be:
+
+```text
+OS-specific collectors
+        ↓
+Unified System Snapshot
+        ↓
+Analysis Engine
+        ↓
+Recommendations
+```
+
+Only after that works well should the project add:
+
+```text
+Cleanup actions
+Undo / quarantine
+GUI
+Background monitoring
+Windows collectors
+Installer packaging
+Code signing
+Automatic updates
+```
+
+Immediate objective:
+
+> Build enough reliable read-only collectors and analysis logic that the program can explain what is installed, what starts automatically, what consumes resources, what consumes disk space, and what deserves review before any cleanup action is allowed.

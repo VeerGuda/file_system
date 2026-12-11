@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+# Generated diagnostic outputs
+diagnostic_report*.json
+.pytest_cache/

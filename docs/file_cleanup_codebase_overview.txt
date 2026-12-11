@@ -1,0 +1,845 @@
+# File Cleanup / System Inspector Codebase
+
+## 1. Project Goal
+
+The long-term goal of this project is to build an installable system cleanup and diagnostics application that can:
+
+- Inspect a laptop's current system health.
+- Determine why the machine may be running slowly.
+- Identify resource-heavy processes and applications.
+- Detect software that starts automatically.
+- Identify old, unused, or potentially unnecessary software.
+- Recommend safe cleanup actions.
+- Eventually support multiple operating-system versions, especially Windows.
+
+The current macOS version is being used as a prototype so the underlying operating-system concepts can be understood before building a more production-ready version.
+
+---
+
+# 2. Current Project Structure
+
+```text
+file_cleanup/
+└── System_Inspector/
+    ├── system_stats.py
+    ├── processes.py
+    ├── startup.py        # next planned component
+    └── software.py       # later component
+```
+
+The current implemented code is mainly split into:
+
+1. `system_stats.py`
+2. `processes.py`
+
+---
+
+# 3. system_stats.py
+
+## Purpose
+
+`system_stats.py` collects a static snapshot of the overall state of the computer.
+
+It currently measures:
+
+- Disk usage
+- Memory usage
+- CPU usage
+- System uptime
+
+The file does not attempt to determine which individual programs are responsible for the usage. That is handled by `processes.py`.
+
+---
+
+## 3.1 Disk Usage
+
+Disk information is collected with:
+
+```python
+os.statvfs("/")
+```
+
+This returns filesystem information such as:
+
+- `f_blocks` — total number of filesystem blocks
+- `f_bavail` — blocks currently available to the user
+- `f_frsize` — size of each filesystem block in bytes
+
+The formulas are:
+
+```text
+total bytes = f_blocks × f_frsize
+
+free bytes = f_bavail × f_frsize
+
+used bytes = total bytes - free bytes
+
+disk usage % = used bytes / total bytes × 100
+```
+
+This measures how full the disk is.
+
+It does NOT measure how actively the disk is currently being read from or written to.
+
+---
+
+## 3.2 Memory Usage
+
+Memory information comes from the macOS command:
+
+```bash
+vm_stat
+```
+
+Python executes it using:
+
+```python
+subprocess.run(...)
+```
+
+`vm_stat` reports memory in pages.
+
+The system page size is retrieved with:
+
+```python
+os.sysconf("SC_PAGE_SIZE")
+```
+
+Each memory category is converted using:
+
+```text
+bytes = number of pages × page size
+```
+
+The current memory categories include:
+
+- Free memory
+- Active memory
+- Inactive memory
+- Wired memory
+- Compressed memory
+
+The values are then converted to GB:
+
+```text
+GB = bytes / 1024³
+```
+
+Total physical RAM is retrieved separately with:
+
+```bash
+sysctl -n hw.memsize
+```
+
+This provides total installed RAM directly in bytes.
+
+### Important Concept
+
+Memory usage changes relatively slowly because programs often keep memory allocated for long periods.
+
+macOS also intentionally uses available RAM for caching and compression, so very low "free" memory does not automatically mean the computer has a problem.
+
+---
+
+## 3.3 CPU Usage
+
+CPU usage is collected using:
+
+```bash
+top -l 1 -n 0
+```
+
+The code finds the line containing:
+
+```text
+CPU usage: X% user, Y% sys, Z% idle
+```
+
+The calculation is:
+
+```text
+CPU usage = 100 - idle %
+```
+
+For example:
+
+```text
+CPU usage: 10% user, 5% sys, 85% idle
+
+CPU usage = 100 - 85
+          = 15%
+```
+
+### Important Concept
+
+CPU usage is highly dynamic.
+
+Unlike memory, CPU activity can change dramatically from second to second.
+
+A single CPU reading is therefore only a snapshot of what the processor was doing during a very short period.
+
+Eventually the application could sample CPU multiple times and calculate averages over longer windows.
+
+---
+
+## 3.4 Uptime
+
+System boot time is retrieved using:
+
+```bash
+sysctl -n kern.boottime
+```
+
+This gives the Unix timestamp of when the machine booted.
+
+Python gets the current Unix time using:
+
+```python
+time.time()
+```
+
+The calculation is:
+
+```text
+uptime seconds = current time - boot time
+```
+
+The result is then converted into:
+
+- Days
+- Hours
+- Minutes
+
+This allows output such as:
+
+```text
+Uptime: 42 days, 4 hours, 19 minutes
+```
+
+---
+
+# 4. processes.py
+
+## Purpose
+
+`processes.py` moves from system-wide measurements to individual running programs.
+
+The goal is to answer questions such as:
+
+- What processes are currently running?
+- Which processes use the most CPU?
+- Which processes use the most memory?
+- Which processes belong to the same application?
+- Which process created another process?
+- What does the process hierarchy look like?
+
+---
+
+# 5. Collecting Processes
+
+The main process collector runs:
+
+```bash
+ps -axo pid,ppid,%cpu,%mem,comm
+```
+
+This returns:
+
+- `PID` — process ID
+- `PPID` — parent process ID
+- `%CPU` — CPU utilization for that process
+- `%MEM` — percentage of system memory used
+- `COMM` — command or executable path
+
+The raw command output is parsed into a list of dictionaries.
+
+Example:
+
+```python
+{
+    "pid": 30200,
+    "ppid": 1,
+    "cpu": 2.3,
+    "mem": 1.9,
+    "command": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+}
+```
+
+The complete result looks conceptually like:
+
+```python
+[
+    process_1,
+    process_2,
+    process_3,
+    ...
+]
+```
+
+This becomes the base dataset used by the rest of the process analyzer.
+
+---
+
+# 6. Top CPU Processes
+
+The process list can be sorted using:
+
+```python
+sorted(
+    processes,
+    key=lambda p: p["cpu"],
+    reverse=True
+)
+```
+
+The function accepts `n`, allowing the caller to request any number of top processes.
+
+For example:
+
+```python
+top_cpu(processes, 10)
+```
+
+returns the 10 processes using the most CPU.
+
+Using a configurable `n` is useful because later analysis may need more than the top 10 processes.
+
+---
+
+# 7. Top Memory Processes
+
+The same idea is used for memory.
+
+Processes are sorted using:
+
+```python
+key=lambda p: p["mem"]
+```
+
+For example:
+
+```python
+top_mem(processes, 10)
+```
+
+returns the 10 processes using the most RAM.
+
+---
+
+# 8. Separating Data From Display
+
+The core analysis functions return Python data rather than printing directly.
+
+For example:
+
+```python
+cpu_processes = top_cpu(processes, 10)
+```
+
+returns a list.
+
+Printing is handled separately through display helpers.
+
+This separation is important because the eventual application may use:
+
+- A GUI
+- JSON
+- An API
+- Files
+- Database storage
+- Diagnostic reports
+
+instead of terminal output.
+
+The internal data should therefore remain structured and reusable.
+
+---
+
+# 9. Grouping Processes Into Applications
+
+Modern applications often run many processes.
+
+For example, Chrome may contain:
+
+```text
+Google Chrome
+Google Chrome Helper
+Google Chrome Helper (Renderer)
+Google Chrome Helper (GPU)
+...
+```
+
+Looking at only individual processes can hide the true resource usage of the application.
+
+The code therefore groups processes by application.
+
+---
+
+## 9.1 Identifying Application Names
+
+`get_app_name()` looks at the process command path.
+
+For example:
+
+```text
+/Applications/Discord.app/Contents/...
+```
+
+becomes:
+
+```text
+Discord
+```
+
+and:
+
+```text
+/Applications/Google Chrome.app/Contents/...
+```
+
+becomes:
+
+```text
+Google Chrome
+```
+
+For executables that are not inside `.app` bundles, the executable filename is used.
+
+---
+
+## 9.2 Application Aggregation
+
+For every application, the program stores information such as:
+
+```python
+{
+    "name": "Google Chrome",
+    "cpu": 38.6,
+    "mem": 30.2,
+    "count": 77,
+    "command": "...",
+    "type": "user_app"
+}
+```
+
+The CPU and memory values of related processes are summed.
+
+The process count records how many individual processes belong to that application.
+
+This provides a better high-level diagnostic view.
+
+---
+
+# 10. Application Type Classification
+
+Applications are currently classified using their executable paths.
+
+Possible values are:
+
+```text
+system
+user_app
+other
+```
+
+Current logic:
+
+```text
+/System/...     → system
+
+/usr/...        → system
+
+*.app/...       → user_app
+
+everything else → other
+```
+
+The order matters.
+
+For example:
+
+```text
+/System/Applications/Messages.app/...
+```
+
+contains `.app`, but it should still be classified as a system application because `/System/` is checked first.
+
+### Limitation
+
+This is intentionally a simple first-pass heuristic.
+
+Later versions may use:
+
+- Code signatures
+- Bundle identifiers
+- Publishers
+- Installation locations
+- Package metadata
+- Ownership
+- Apple system metadata
+
+to classify applications more accurately.
+
+---
+
+# 11. Top Applications
+
+Once processes have been grouped, applications can also be sorted.
+
+Examples:
+
+```python
+top_apps_cpu(apps, 10)
+```
+
+and:
+
+```python
+top_apps_mem(apps, 10)
+```
+
+This allows output such as:
+
+```text
+APP                    CPU%   MEM%   PROCESSES
+Discord                63.3   2.2    7
+Visual Studio Code     55.0   5.5    17
+Google Chrome          38.6   30.2   77
+```
+
+This is more useful for diagnosing the computer than looking only at individual helper processes.
+
+---
+
+# 12. Process Trees
+
+Every process has:
+
+```text
+PID
+PPID
+```
+
+`PID` identifies the process itself.
+
+`PPID` identifies the process that created it.
+
+Example:
+
+```text
+Google Chrome
+PID = 30200
+```
+
+A Chrome helper might have:
+
+```text
+PID = 10794
+PPID = 30200
+```
+
+This means the Chrome process is the parent of the helper process.
+
+---
+
+## 12.1 Parent-to-Children Lookup
+
+`build_process_tree()` first builds a dictionary where:
+
+```text
+parent PID → list of child processes
+```
+
+Conceptually:
+
+```python
+{
+    30200: [
+        chrome_helper_1,
+        chrome_helper_2,
+        chrome_helper_3
+    ]
+}
+```
+
+This lookup makes it easy to retrieve all immediate children of a process.
+
+---
+
+## 12.2 Recursive Nodes
+
+`make_node()` converts each process into a nested dictionary:
+
+```python
+{
+    "pid": ...,
+    "name": ...,
+    "cpu": ...,
+    "mem": ...,
+    "children": [...]
+}
+```
+
+For each process, the function finds processes whose PPID matches its PID.
+
+It then recursively performs the same operation for every child.
+
+This creates structures such as:
+
+```text
+Google Chrome
+├── Chrome Helper
+├── Chrome Helper
+└── Chrome Helper
+    └── another child
+```
+
+---
+
+## 12.3 Finding Root Processes
+
+`create_process_tree()` finds processes whose parent is not present in the current process list.
+
+Those processes are treated as roots.
+
+On macOS, the main process tree is typically heavily rooted around:
+
+```text
+launchd
+PID 1
+```
+
+because `launchd` is responsible for starting many system and user processes.
+
+---
+
+# 13. Process Subtrees
+
+Printing the complete process tree produces too much information.
+
+A subtree helper can locate a particular PID and return only that process and its descendants.
+
+Example:
+
+```text
+find subtree for PID 30200
+```
+
+could return:
+
+```text
+Google Chrome
+├── Chrome Helper
+├── Chrome Helper
+├── Chrome Helper
+└── ...
+```
+
+This makes the process tree useful for inspecting one application at a time.
+
+---
+
+# 14. Current Data Flow
+
+The current process system can be viewed as:
+
+```text
+macOS
+  │
+  ▼
+ps
+  │
+  ▼
+get_processes()
+  │
+  ▼
+list of process dictionaries
+  │
+  ├──────────────► top_cpu()
+  │
+  ├──────────────► top_mem()
+  │
+  ├──────────────► group_by_application()
+  │                    │
+  │                    ├──► top_apps_cpu()
+  │                    │
+  │                    └──► top_apps_mem()
+  │
+  └──────────────► create_process_tree()
+                       │
+                       └──► process subtree inspection
+```
+
+---
+
+# 15. Why the Current Architecture Is Useful
+
+The code is intentionally being split into:
+
+```text
+collection
+analysis
+presentation
+```
+
+For example:
+
+```text
+get_processes()
+    ↓
+raw structured data
+    ↓
+top_cpu() / grouping / tree building
+    ↓
+analysis results
+    ↓
+CLI / GUI / report
+```
+
+This makes the system easier to expand later.
+
+The eventual Windows implementation can collect the same conceptual data using different operating-system interfaces while keeping much of the analysis architecture similar.
+
+---
+
+# 16. Next Component: Startup Inspection
+
+The next planned file is:
+
+```text
+startup.py
+```
+
+Its purpose will be to answer:
+
+> Why is this program running, and was it configured to start automatically?
+
+On macOS, the first locations to inspect are:
+
+```text
+~/Library/LaunchAgents
+/Library/LaunchAgents
+/Library/LaunchDaemons
+```
+
+The program will eventually extract information such as:
+
+```python
+{
+    "name": "com.example.agent",
+    "path": ".../com.example.agent.plist",
+    "program": "/Applications/Example.app/...",
+    "runs_at_load": True,
+    "type": "launch_agent"
+}
+```
+
+This can later be connected with process information.
+
+---
+
+# 17. Future Components
+
+After startup inspection, likely components include:
+
+## Installed Software
+
+```text
+software.py
+```
+
+Collect:
+
+- Installed applications
+- Version
+- Location
+- Size
+- Publisher
+- Installation metadata
+- Possibly last-used information
+
+## File Analysis
+
+Inspect:
+
+- Large files
+- Old files
+- Downloads
+- Temporary files
+- Cache directories
+- Duplicate files
+
+## Security Analysis
+
+Later investigate:
+
+- Unknown executables
+- Unsigned software
+- Unusual startup entries
+- Unexpected background processes
+- Existing OS security-tool results
+
+The program should recommend investigation rather than automatically deleting unfamiliar processes.
+
+## Cleanup Engine
+
+Eventually introduce a separate cleanup layer:
+
+```text
+diagnostic data
+    ↓
+analysis
+    ↓
+recommendation
+    ↓
+user approval
+    ↓
+cleanup action
+```
+
+Cleanup actions should initially be conservative and reversible.
+
+Examples:
+
+- Disable startup entry
+- Move file to Trash
+- Quarantine suspicious file
+- Launch normal application uninstaller
+- Remove known cache data
+
+---
+
+# 18. Overall Long-Term Architecture
+
+```text
+SYSTEM COLLECTORS
+    │
+    ├── System stats
+    ├── Processes
+    ├── Startup entries
+    ├── Installed software
+    └── Files
+    │
+    ▼
+SYSTEM SNAPSHOT
+    │
+    ▼
+ANALYSIS ENGINE
+    │
+    ├── Performance analysis
+    ├── Cleanup analysis
+    └── Security analysis
+    │
+    ▼
+RECOMMENDATIONS
+    │
+    ▼
+USER APPROVAL
+    │
+    ▼
+CLEANUP / DISABLE / QUARANTINE
+```
+
+The current project is building the **System Collectors** portion first.
+
+That ensures the application understands what is actually happening on the machine before it attempts to modify or remove anything.
