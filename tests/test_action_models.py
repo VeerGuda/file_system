@@ -1,0 +1,358 @@
+"""
+tests/test_action_models.py
+
+Unit tests for Actions.models and Actions package exports.
+"""
+
+import json
+import pytest
+
+import Actions
+from Actions import (
+    ALLOWED_ACTION_TYPES,
+    VALID_RISK_LEVELS,
+    ActionResult,
+    ProposedAction,
+    ValidationResult,
+)
+from Actions import models as action_models
+
+
+def _make_action(**overrides) -> ProposedAction:
+    base = {
+        "id": "act-001",
+        "action_type": "trash_file",
+        "target": "/Users/test/Downloads/old_installer.dmg",
+        "source_recommendation_id": "rec-001",
+    }
+    base.update(overrides)
+    return ProposedAction(**base)
+
+
+# ---------------------------------------------------------------------------
+# Package-level exports & constants
+# ---------------------------------------------------------------------------
+
+
+def test_package_exports():
+    expected_all = {
+        "ALLOWED_ACTION_TYPES",
+        "VALID_RISK_LEVELS",
+        "ProposedAction",
+        "ValidationResult",
+        "ActionResult",
+    }
+    assert set(Actions.__all__) == expected_all
+    assert Actions.ALLOWED_ACTION_TYPES is action_models.ALLOWED_ACTION_TYPES
+    assert Actions.VALID_RISK_LEVELS is action_models.VALID_RISK_LEVELS
+    assert Actions.ProposedAction is action_models.ProposedAction
+    assert Actions.ValidationResult is action_models.ValidationResult
+    assert Actions.ActionResult is action_models.ActionResult
+
+
+def test_constants_exact_values_and_immutable():
+    assert isinstance(ALLOWED_ACTION_TYPES, frozenset)
+    assert ALLOWED_ACTION_TYPES == frozenset({
+        "trash_file",
+        "quarantine_file",
+        "clear_cache",
+        "disable_startup_item",
+    })
+    assert isinstance(VALID_RISK_LEVELS, frozenset)
+    assert VALID_RISK_LEVELS == frozenset({"low", "medium", "high"})
+
+
+# ---------------------------------------------------------------------------
+# ProposedAction valid creation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "action_type",
+    ["trash_file", "quarantine_file", "clear_cache", "disable_startup_item"],
+)
+def test_proposed_action_valid_action_types(action_type):
+    action = _make_action(action_type=action_type)
+    assert action.action_type == action_type
+    assert action.risk == "low"
+    assert action.reversible is True
+    assert action.requires_admin is False
+    assert action.description == ""
+    assert action.metadata == {}
+
+
+@pytest.mark.parametrize("risk", ["low", "medium", "high"])
+def test_proposed_action_valid_risk_levels(risk):
+    action = _make_action(risk=risk)
+    assert action.risk == risk
+
+
+def test_proposed_action_explicit_optional_fields():
+    action = _make_action(
+        action_type="disable_startup_item",
+        risk="medium",
+        reversible=True,
+        requires_admin=True,
+        description="Disable helper agent at login",
+        metadata={"label": "com.example.helper", "size_bytes": 4096},
+    )
+    assert action.requires_admin is True
+    assert action.description == "Disable helper agent at login"
+    assert action.metadata == {"label": "com.example.helper", "size_bytes": 4096}
+
+
+# ---------------------------------------------------------------------------
+# ProposedAction safety refusals & validation errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_action_type",
+    [
+        "delete_file",
+        "permanent_delete",
+        "rm_rf",
+        "run_command",
+        "exec_shell",
+        "uninstall_app",
+        "",
+        "   ",
+        "TRASH_FILE",
+        None,
+        123,
+    ],
+)
+def test_proposed_action_rejects_disallowed_action_types(bad_action_type):
+    with pytest.raises(ValueError, match="Invalid action_type"):
+        _make_action(action_type=bad_action_type)
+
+
+@pytest.mark.parametrize("bad_risk", ["critical", "none", "LOW", "", "  ", None, 2])
+def test_proposed_action_rejects_invalid_risk(bad_risk):
+    with pytest.raises(ValueError, match="Invalid risk"):
+        _make_action(risk=bad_risk)
+
+
+@pytest.mark.parametrize("field_name", ["id", "target", "source_recommendation_id"])
+@pytest.mark.parametrize("bad_value", ["", "   ", "\t\n", None, 42, []])
+def test_proposed_action_rejects_empty_or_non_str_required_fields(field_name, bad_value):
+    with pytest.raises(ValueError, match=f"{field_name} must be a non-empty string"):
+        _make_action(**{field_name: bad_value})
+
+
+@pytest.mark.parametrize("bad_bool", [1, 0, "true", "false", None, []])
+def test_proposed_action_rejects_non_bool_reversible(bad_bool):
+    with pytest.raises(ValueError, match="reversible must be a bool"):
+        _make_action(reversible=bad_bool)
+
+
+@pytest.mark.parametrize("bad_bool", [1, 0, "true", "false", None, {}])
+def test_proposed_action_rejects_non_bool_requires_admin(bad_bool):
+    with pytest.raises(ValueError, match="requires_admin must be a bool"):
+        _make_action(requires_admin=bad_bool)
+
+
+@pytest.mark.parametrize("bad_desc", [None, 123, ["desc"], {"text": "x"}])
+def test_proposed_action_rejects_non_str_description(bad_desc):
+    with pytest.raises(ValueError, match="description must be a str"):
+        _make_action(description=bad_desc)
+
+
+@pytest.mark.parametrize("bad_meta", [None, [], "key=val", 123, ("a", 1)])
+def test_proposed_action_rejects_non_dict_metadata(bad_meta):
+    with pytest.raises(ValueError, match="metadata must be a dict"):
+        _make_action(metadata=bad_meta)
+
+
+# ---------------------------------------------------------------------------
+# ProposedAction serialization: to_dict() and from_dict()
+# ---------------------------------------------------------------------------
+
+
+def test_proposed_action_json_round_trip():
+    original = _make_action(
+        action_type="quarantine_file",
+        risk="high",
+        reversible=True,
+        requires_admin=False,
+        description="Quarantine suspicious binary",
+        metadata={"sha256": "abc123", "size_mb": 12.5},
+    )
+    payload = json.dumps(original.to_dict())
+    restored = ProposedAction.from_dict(json.loads(payload))
+    assert restored == original
+
+
+def test_proposed_action_from_dict_uses_defaults_when_optional_keys_omitted():
+    minimal = {
+        "id": "act-min",
+        "action_type": "clear_cache",
+        "target": "/Users/test/Library/Caches/com.example.app",
+        "source_recommendation_id": "rec-cache",
+    }
+    action = ProposedAction.from_dict(minimal)
+    assert action.risk == "low"
+    assert action.reversible is True
+    assert action.requires_admin is False
+    assert action.description == ""
+    assert action.metadata == {}
+
+
+def test_proposed_action_to_dict_defensive_copy():
+    action = _make_action(metadata={"k": "v"})
+    as_dict = action.to_dict()
+    as_dict["id"] = "mutated"
+    as_dict["metadata"]["k"] = "changed"
+    as_dict["metadata"]["extra"] = 999
+
+    assert action.id == "act-001"
+    assert action.metadata == {"k": "v"}
+
+
+def test_proposed_action_from_dict_defensive_copy():
+    raw = {
+        "id": "act-copy",
+        "action_type": "trash_file",
+        "target": "/tmp/a.log",
+        "source_recommendation_id": "rec-1",
+        "metadata": {"k": "v"},
+    }
+    action = ProposedAction.from_dict(raw)
+    raw["metadata"]["k"] = "mutated"
+    assert action.metadata == {"k": "v"}
+
+
+@pytest.mark.parametrize("bad_input", [None, [], "not-a-dict", 42, ("a", "b")])
+def test_proposed_action_from_dict_rejects_non_dict(bad_input):
+    with pytest.raises(ValueError, match="expects a dict"):
+        ProposedAction.from_dict(bad_input)
+
+
+@pytest.mark.parametrize(
+    "missing_key",
+    ["id", "action_type", "target", "source_recommendation_id"],
+)
+def test_proposed_action_from_dict_missing_required_key(missing_key):
+    data = {
+        "id": "act-1",
+        "action_type": "trash_file",
+        "target": "/tmp/x",
+        "source_recommendation_id": "rec-1",
+    }
+    del data[missing_key]
+    with pytest.raises(ValueError, match=missing_key):
+        ProposedAction.from_dict(data)
+
+
+def test_proposed_action_from_dict_missing_all_required_keys():
+    with pytest.raises(ValueError, match="Missing required field"):
+        ProposedAction.from_dict({})
+
+
+def test_proposed_action_from_dict_rejects_invalid_values():
+    data = {
+        "id": "act-bad",
+        "action_type": "delete_file",
+        "target": "/tmp/x",
+        "source_recommendation_id": "rec-1",
+    }
+    with pytest.raises(ValueError, match="Invalid action_type"):
+        ProposedAction.from_dict(data)
+
+    bad_meta = {
+        "id": "act-bad-meta",
+        "action_type": "trash_file",
+        "target": "/tmp/x",
+        "source_recommendation_id": "rec-1",
+        "metadata": ["not", "a", "dict"],
+    }
+    with pytest.raises(ValueError, match="metadata must be a dict"):
+        ProposedAction.from_dict(bad_meta)
+
+
+# ---------------------------------------------------------------------------
+# ValidationResult
+# ---------------------------------------------------------------------------
+
+
+def test_validation_result_defaults_and_to_dict():
+    vr = ValidationResult(valid=True)
+    assert vr.valid is True
+    assert vr.reason is None
+    assert vr.checks == {}
+    assert vr.to_dict() == {"valid": True, "reason": None, "checks": {}}
+
+
+def test_validation_result_explicit_and_defensive_copy():
+    vr = ValidationResult(
+        valid=False,
+        reason="Target path is protected",
+        checks={"exists": True, "protected_path": False},
+    )
+    as_dict = vr.to_dict()
+    assert as_dict == {
+        "valid": False,
+        "reason": "Target path is protected",
+        "checks": {"exists": True, "protected_path": False},
+    }
+    # JSON serializable
+    assert json.loads(json.dumps(as_dict)) == as_dict
+
+    # Defensive copy of checks
+    as_dict["checks"]["protected_path"] = True
+    as_dict["checks"]["injected"] = 1
+    assert vr.checks == {"exists": True, "protected_path": False}
+
+
+# ---------------------------------------------------------------------------
+# ActionResult
+# ---------------------------------------------------------------------------
+
+
+def test_action_result_defaults_and_to_dict():
+    res = ActionResult(
+        success=True,
+        dry_run=True,
+        action_id="act-001",
+        action_type="trash_file",
+        target="/Users/test/Downloads/old.dmg",
+        message="Dry run: would move file to Trash",
+    )
+    expected = {
+        "success": True,
+        "dry_run": True,
+        "action_id": "act-001",
+        "action_type": "trash_file",
+        "target": "/Users/test/Downloads/old.dmg",
+        "message": "Dry run: would move file to Trash",
+        "original_path": None,
+        "new_path": None,
+        "reversible": True,
+        "error": None,
+    }
+    as_dict = res.to_dict()
+    assert as_dict == expected
+    assert json.loads(json.dumps(as_dict)) == expected
+
+
+def test_action_result_explicit_fields_and_error():
+    res = ActionResult(
+        success=False,
+        dry_run=False,
+        action_id="act-002",
+        action_type="quarantine_file",
+        target="/Users/test/Downloads/bad.bin",
+        message="Failed to quarantine file",
+        original_path="/Users/test/Downloads/bad.bin",
+        new_path="/Users/test/.quarantine/bad.bin",
+        reversible=False,
+        error="PermissionError: access denied",
+    )
+    as_dict = res.to_dict()
+    assert as_dict["success"] is False
+    assert as_dict["dry_run"] is False
+    assert as_dict["original_path"] == "/Users/test/Downloads/bad.bin"
+    assert as_dict["new_path"] == "/Users/test/.quarantine/bad.bin"
+    assert as_dict["reversible"] is False
+    assert as_dict["error"] == "PermissionError: access denied"
+    assert json.loads(json.dumps(as_dict)) == as_dict
