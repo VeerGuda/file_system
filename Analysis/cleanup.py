@@ -33,6 +33,7 @@ from cleaners.generic_macos import (
 )
 from cleaners.homebrew import inspect_homebrew
 from cleaners.npm import inspect_npm
+from cleaners.pip import inspect_pip
 from models.cleanup_candidate import CleanupCandidate
 from models.recommendation import create_recommendation, sort_recommendations
 
@@ -461,6 +462,7 @@ def analyze_cleanup_intelligence(
         for vendor_cands in (
             inspect_homebrew(home_dir=home_dir, probe_runner=runner),
             inspect_npm(home_dir=home_dir, probe_runner=runner),
+            inspect_pip(home_dir=home_dir, probe_runner=runner),
             inspect_docker(probe_runner=runner),
         ):
             tagged_candidates.extend(("vendor", cand) for cand in vendor_cands)

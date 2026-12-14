@@ -7,6 +7,17 @@ memory pressure, and application sprawl. Consumes ONLY structured snapshot data.
 
 from models.recommendation import create_recommendation, sort_recommendations
 
+CORE_MACOS_UI_PROCESSES = frozenset({
+    "WindowServer",
+    "Dock",
+    "Finder",
+    "loginwindow",
+    "SystemUIServer",
+    "ControlCenter",
+    "kernel_task",
+    "launchd",
+})
+
 
 def analyze_system_vitals(snapshot):
     """
@@ -141,26 +152,40 @@ def analyze_application_resources(snapshot):
         mem_pct = app.get("mem_percent", 0.0)
         proc_count = app.get("process_count", 1)
         is_startup = app.get("startup", False)
+        is_core_macos_ui = name in CORE_MACOS_UI_PROCESSES
 
-        # High CPU Application
-        if cpu_pct >= 35.0:
+        # High / Elevated CPU Application
+        if cpu_pct >= 20.0:
+            is_high_cpu = cpu_pct >= 35.0
+            rec_prefix = "perf-app-high-cpu" if is_high_cpu else "perf-app-mod-cpu"
+            base_reason = (
+                f"{name} is currently utilizing {cpu_pct:.1f}% CPU across {proc_count} process(es)."
+                if is_high_cpu
+                else f"{name} is actively using {cpu_pct:.1f}% CPU."
+            )
+            if is_core_macos_ui:
+                severity = "info"
+                title = f"Core macOS Process {name} CPU Activity"
+                reason = (
+                    f"{base_reason} "
+                    "This is a core macOS system/display process whose CPU reflects active graphics, "
+                    "video, or external-display load — not a user app to kill."
+                )
+            else:
+                severity = "high" if is_high_cpu else "medium"
+                title = (
+                    f"{name} is Consuming Significant CPU"
+                    if is_high_cpu
+                    else f"Elevated CPU Usage by {name}"
+                )
+                reason = base_reason
+
             findings.append(create_recommendation(
-                rec_id=f"perf-app-high-cpu-{name.lower().replace(' ', '-')}",
+                rec_id=f"{rec_prefix}-{name.lower().replace(' ', '-')}",
                 category="performance",
-                severity="high",
-                title=f"{name} is Consuming Significant CPU",
-                reason=f"{name} is currently utilizing {cpu_pct:.1f}% CPU across {proc_count} process(es).",
-                target=name,
-                action="inspect_app_activity",
-                reversible=True
-            ))
-        elif cpu_pct >= 20.0:
-            findings.append(create_recommendation(
-                rec_id=f"perf-app-mod-cpu-{name.lower().replace(' ', '-')}",
-                category="performance",
-                severity="medium",
-                title=f"Elevated CPU Usage by {name}",
-                reason=f"{name} is actively using {cpu_pct:.1f}% CPU.",
+                severity=severity,
+                title=title,
+                reason=reason,
                 target=name,
                 action="inspect_app_activity",
                 reversible=True
@@ -210,7 +235,7 @@ def analyze_application_resources(snapshot):
             ))
 
         # Startup daemons consuming active resources
-        if is_startup and (cpu_pct >= 5.0 or mem_pct >= 2.0):
+        if is_startup and not is_core_macos_ui and (cpu_pct >= 5.0 or mem_pct >= 2.0):
             findings.append(create_recommendation(
                 rec_id=f"perf-startup-resource-{name.lower().replace(' ', '-')}",
                 category="performance",

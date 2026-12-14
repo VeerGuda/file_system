@@ -215,6 +215,34 @@ RECIPES: Dict[str, CleanupRecipe] = {
         preview_command=("npm", "config", "get", "cache"),
         native_cleanup_command=("npm", "cache", "verify"),
     ),
+    "pip_cache_purge": CleanupRecipe(
+        id="pip_cache_purge",
+        source="pip",
+        category="vendor_managed_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=False,
+        preferred_action="native_cleanup",
+        documentation="https://pip.pypa.io/en/stable/cli/pip_cache/",
+        disposable_rationale=(
+            "pip wheel and HTTP download caches are safely rebuildable from package indexes; "
+            "clearing them only increases download/build time on future installs."
+        ),
+        exclusions=(
+            "Installed packages in site-packages",
+            "Virtual environments (.venv/venv)",
+            "requirements.txt, pyproject.toml, and lockfiles",
+            "pip configuration files",
+        ),
+        detection={
+            "executable": "pip3",
+            "fallback_executable": "pip",
+            "cache_path_hint": "~/Library/Caches/pip",
+        },
+        preview_command=("pip3", "cache", "info"),
+        native_cleanup_command=("pip3", "cache", "purge"),
+    ),
     "docker_build_cache": CleanupRecipe(
         id="docker_build_cache",
         source="Docker",
@@ -429,7 +457,7 @@ def match_recipe_for_candidate(candidate: CleanupCandidate) -> Optional[CleanupR
     Match a CleanupCandidate to its governing CleanupRecipe, if any.
 
     Prioritizes explicit native_cleanup_id matches, then vendor-specific cues
-    (Homebrew, npm, Docker), then macOS standard categories.
+    (Homebrew, npm, pip, Docker), then macOS standard categories.
     """
     if not isinstance(candidate, CleanupCandidate):
         return None
@@ -443,7 +471,7 @@ def match_recipe_for_candidate(candidate: CleanupCandidate) -> Optional[CleanupR
     id_l = candidate.id.strip().lower()
     native_id_l = (candidate.native_cleanup_id or "").strip().lower()
 
-    # 2. Vendor-managed resources (Homebrew, npm, Docker)
+    # 2. Vendor-managed resources (Homebrew, npm, pip, Docker)
     is_cache_or_vendor = (
         candidate.target_type == "vendor_resource"
         or candidate.category in ("vendor_managed_cache", "cache", "developer_cache")
@@ -465,6 +493,19 @@ def match_recipe_for_candidate(candidate: CleanupCandidate) -> Optional[CleanupR
         or "/.npm/" in target_l
     ):
         return RECIPES["npm_cache_verify"]
+
+    target_trimmed = target_l.rstrip("/")
+    if is_cache_or_vendor and (
+        source_l in ("pip", "pip3")
+        or source_l.startswith("pip ")
+        or source_l.startswith("pip3 ")
+        or target_l.startswith("pip:")
+        or target_trimmed.endswith("/library/caches/pip")
+        or "/library/caches/pip/" in target_l
+        or target_trimmed.endswith("/.cache/pip")
+        or "/.cache/pip/" in target_l
+    ):
+        return RECIPES["pip_cache_purge"]
 
     is_docker_candidate = (
         source_l == "docker"

@@ -2,12 +2,12 @@
 tests/test_recipes.py
 
 Strictly read-only unit tests for Analysis/recipes.py:
-- All 9 built-in RECIPES metadata, tiers, docs, rationales, exclusions, and defensive to_dict()
+- All 10 built-in RECIPES metadata, tiers, docs, rationales, exclusions, and defensive to_dict()
 - CleanupRecipe validation rejecting forbidden flags, unsafe commands, raw strings,
   non-allowlisted preview commands, empty docs/exclusions, and invalid risk/tier/category/action
-- match_recipe_for_candidate across explicit native_cleanup_id, Homebrew, npm, Docker
+- match_recipe_for_candidate across explicit native_cleanup_id, Homebrew, npm, pip, Docker
   (build cache, images, stopped containers with reconstructible=False & persistent_state=False,
-  volumes), macOS categories, and negative non-matching cases (e.g., Docker.app)
+  volumes), macOS categories, and negative non-matching cases (e.g., Docker.app, pipette, pipx, pipewire)
 """
 
 import json
@@ -31,6 +31,7 @@ from models.cleanup_candidate import (
 EXPECTED_RECIPE_IDS = frozenset({
     "homebrew_cleanup",
     "npm_cache_verify",
+    "pip_cache_purge",
     "docker_build_cache",
     "docker_unused_images_containers",
     "docker_volumes",
@@ -67,12 +68,12 @@ def _valid_recipe_kwargs(**overrides):
 # ---------------------------------------------------------------------------
 
 
-def test_builtin_recipes_exact_nine_ids_and_lookup_helpers():
+def test_builtin_recipes_exact_ten_ids_and_lookup_helpers():
     assert set(RECIPES.keys()) == EXPECTED_RECIPE_IDS
-    assert len(RECIPES) == 9
+    assert len(RECIPES) == 10
 
     listed = list_recipes()
-    assert len(listed) == 9
+    assert len(listed) == 10
     assert {r.id for r in listed} == EXPECTED_RECIPE_IDS
 
     for recipe_id in EXPECTED_RECIPE_IDS:
@@ -151,6 +152,24 @@ def test_builtin_recipe_specific_semantics():
     assert npm.preferred_action == "native_cleanup"
     assert npm.preview_command == ("npm", "config", "get", "cache")
     assert npm.native_cleanup_command == ("npm", "cache", "verify")
+
+    pip_recipe = RECIPES["pip_cache_purge"]
+    assert pip_recipe.source == "pip"
+    assert pip_recipe.category == "vendor_managed_cache"
+    assert pip_recipe.safety_tier == "A"
+    assert pip_recipe.reconstructible is True
+    assert pip_recipe.requires_app_stopped is False
+    assert pip_recipe.preferred_action == "native_cleanup"
+    assert pip_recipe.preview_command == ("pip3", "cache", "info")
+    assert pip_recipe.native_cleanup_command == ("pip3", "cache", "purge")
+    assert "pip.pypa.io" in pip_recipe.documentation
+    exclusions_text = " ".join(pip_recipe.exclusions).lower()
+    assert "site-packages" in exclusions_text
+    assert "virtual environment" in exclusions_text or ".venv" in exclusions_text
+    assert "requirements.txt" in exclusions_text
+    assert "configuration" in exclusions_text
+    assert pip_recipe.detection.get("executable") == "pip3"
+    assert pip_recipe.detection.get("fallback_executable") == "pip"
 
     dbc = RECIPES["docker_build_cache"]
     assert dbc.safety_tier == "A"
@@ -396,6 +415,128 @@ def test_match_recipe_npm_variants():
     ):
         cand = CleanupCandidate(**kwargs)
         assert match_recipe_for_candidate(cand) is RECIPES["npm_cache_verify"]
+
+
+def test_match_recipe_pip_positive_and_negative_variants():
+    # Positive matches for pip caches
+    for kwargs in (
+        {
+            "id": "pip-1",
+            "target": "/Users/u/Library/Caches/pip",
+            "target_type": "vendor_resource",
+            "category": "vendor_managed_cache",
+            "source": "pip",
+        },
+        {
+            "id": "pip-2",
+            "target": "/Users/u/.cache/pip",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": "pip3",
+        },
+        {
+            "id": "pip-3",
+            "target": "/custom/pip/cache",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": "pip Cache",
+        },
+        {
+            "id": "pip-4",
+            "target": "/custom/pip3/cache",
+            "target_type": "directory",
+            "category": "cache",
+            "source": "pip3 cache",
+        },
+        {
+            "id": "pip-5",
+            "target": "pip:cache",
+            "target_type": "vendor_resource",
+            "category": "vendor_managed_cache",
+        },
+        {
+            "id": "pip-6",
+            "target": "/Users/u/Library/Caches/pip/",
+            "target_type": "directory",
+            "category": "cache",
+            "source": None,
+        },
+        {
+            "id": "pip-7",
+            "target": "/Users/u/Library/Caches/pip/http-v2",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": None,
+        },
+        {
+            "id": "pip-8",
+            "target": "/Users/u/.cache/pip/wheels",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": None,
+        },
+    ):
+        cand = CleanupCandidate(**kwargs)
+        assert match_recipe_for_candidate(cand) is RECIPES["pip_cache_purge"]
+
+    # Negative matches: similarly named tools must NEVER match pip_cache_purge
+    for kwargs in (
+        {
+            "id": "neg-pipette-dev",
+            "target": "/Users/u/Library/Caches/pipette",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": "pipette",
+        },
+        {
+            "id": "neg-pipx-dev",
+            "target": "/Users/u/Library/Caches/pipx",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": "pipx",
+        },
+        {
+            "id": "neg-pipewire-dev",
+            "target": "/Users/u/.cache/pipewire",
+            "target_type": "directory",
+            "category": "developer_cache",
+            "source": "pipewire",
+        },
+        {
+            "id": "neg-pip-personal",
+            "target": "/Users/u/Documents/pip-requirements.txt",
+            "target_type": "file",
+            "category": "personal_file",
+            "source": "pip",
+        },
+        {
+            "id": "neg-pip-app-support",
+            "target": "/Users/u/Library/Application Support/pip",
+            "target_type": "directory",
+            "category": "app_support",
+            "source": "pip",
+        },
+        {
+            "id": "neg-pip-installed-app",
+            "target": "/Applications/Pip.app",
+            "target_type": "app",
+            "category": "installed_app",
+            "source": "pip",
+        },
+    ):
+        cand = CleanupCandidate(**kwargs)
+        assert match_recipe_for_candidate(cand) is None
+
+    # Standard caches for pipette/pipx/pipewire must match macos_standard_caches, NOT pip_cache_purge
+    for name in ("pipette", "pipx", "pipewire"):
+        cand = CleanupCandidate(
+            id=f"neg-std-{name}",
+            target=f"/Users/u/Library/Caches/{name}",
+            target_type="directory",
+            category="cache",
+            source=name,
+        )
+        assert match_recipe_for_candidate(cand) is RECIPES["macos_standard_caches"]
 
 
 def test_match_recipe_docker_build_cache_images_containers_and_volumes():

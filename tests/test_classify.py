@@ -404,6 +404,213 @@ def test_classify_cache_shipit_auto_updater_noted_in_evidence(tmp_path):
     assert any(".shipit" in ev.lower() and "auto-updater" in ev.lower() for ev in cand.evidence)
 
 
+def test_classify_cache_vendor_folder_running_chrome_adds_blocker(tmp_path):
+    home = _make_home(tmp_path)
+    google_cache = home / "Library" / "Caches" / "Google"
+    (google_cache / "Chrome").mkdir(parents=True)
+
+    snap = {
+        "applications": [
+            {
+                "name": "Google Chrome",
+                "bundle_id": "com.google.Chrome",
+                "path": "/Applications/Google Chrome.app",
+                "type": "user_app",
+                "last_used": _date_days_ago(0),
+            }
+        ],
+        "processes": [
+            {
+                "pid": 801,
+                "cpu": 12.0,
+                "mem": 7.5,
+                "command": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            }
+        ],
+    }
+    idx = build_ownership_index(snap, now=FIXED_NOW)
+
+    cand = classify_cache(
+        {"name": "Google", "path": str(google_cache), "size_bytes": 1200 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand is not None
+    assert cand.category == "cache"
+    assert cand.safety_tier == "A"
+    assert cand.source == "Google Chrome"
+    assert cand.installed_app is True
+    assert cand.app_running is True
+    assert "Close Google Chrome before cleaning this cache." in cand.blockers
+
+
+def test_classify_cache_vendor_folder_closed_single_chrome_clear_cache(tmp_path):
+    home = _make_home(tmp_path)
+    google_cache = home / "Library" / "Caches" / "Google"
+    (google_cache / "Chrome").mkdir(parents=True)
+
+    snap = {
+        "applications": [
+            {
+                "name": "Google Chrome",
+                "bundle_id": "com.google.Chrome",
+                "path": "/Applications/Google Chrome.app",
+                "type": "user_app",
+                "last_used": _date_days_ago(3),
+            }
+        ],
+        "processes": [],
+    }
+    idx = build_ownership_index(snap, now=FIXED_NOW)
+
+    cand = classify_cache(
+        {"name": "Google", "path": str(google_cache), "size_bytes": 900 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand is not None
+    assert cand.category == "cache"
+    assert cand.safety_tier == "A"
+    assert cand.source == "Google Chrome"
+    assert cand.installed_app is True
+    assert cand.app_running is False
+    assert cand.recommended_action == "clear_cache"
+    assert cand.blockers == []
+
+
+def test_classify_cache_vendor_folder_multiple_closed_apps_conservative_review(tmp_path):
+    home = _make_home(tmp_path)
+    google_cache = home / "Library" / "Caches" / "Google"
+    (google_cache / "Chrome").mkdir(parents=True)
+    (google_cache / "Drive").mkdir(parents=True)
+
+    snap = {
+        "applications": [
+            {
+                "name": "Google Chrome",
+                "bundle_id": "com.google.Chrome",
+                "path": "/Applications/Google Chrome.app",
+                "type": "user_app",
+                "last_used": _date_days_ago(5),
+            },
+            {
+                "name": "Google Drive",
+                "bundle_id": "com.google.drivefs",
+                "path": "/Applications/Google Drive.app",
+                "type": "user_app",
+                "last_used": _date_days_ago(2),
+            },
+        ],
+        "processes": [],
+    }
+    idx = build_ownership_index(snap, now=FIXED_NOW)
+
+    cand = classify_cache(
+        {"name": "Google", "path": str(google_cache), "size_bytes": 1500 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand is not None
+    assert cand.category == "cache"
+    assert cand.safety_tier == "A"
+    assert cand.installed_app is True
+    assert cand.app_running is False
+    assert cand.recommended_action == "review"
+    assert "Google Chrome" in (cand.source or "")
+    assert "Google Drive" in (cand.source or "")
+    assert cand.blockers == []
+
+
+def test_classify_cache_shared_image_cache_preview_does_not_false_match_apple_preview(tmp_path):
+    home = _make_home(tmp_path)
+    shared_cache = home / "Library" / "Caches" / "SharedImageCache"
+    (shared_cache / "Preview").mkdir(parents=True)
+
+    snap = {
+        "applications": [
+            {
+                "name": "Preview",
+                "bundle_id": "com.apple.Preview",
+                "path": "/System/Applications/Preview.app",
+                "type": "system",
+                "last_used": _date_days_ago(1),
+            },
+            {
+                "name": "SharedImageCache Preview",
+                "bundle_id": "com.apple.Preview",
+                "path": "/System/Applications/Preview.app",
+                "type": "system",
+                "last_used": _date_days_ago(1),
+            },
+        ],
+        "processes": [],
+    }
+    idx = build_ownership_index(snap, now=FIXED_NOW)
+
+    cand = classify_cache(
+        {"name": "SharedImageCache", "path": str(shared_cache), "size_bytes": 250 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand is not None
+    assert cand.category == "cache"
+    assert cand.source is None
+    assert cand.installed_app is None
+    assert cand.app_running is None
+
+
+def test_classify_cache_vendor_folder_never_follows_symlinked_child_dir(tmp_path):
+    home = _make_home(tmp_path)
+    vendor_cache = home / "Library" / "Caches" / "VendorBox"
+    vendor_cache.mkdir(parents=True)
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir()
+    symlink_child = vendor_cache / "Helper"
+    os.symlink(outside_dir, symlink_child)
+
+    # Indexed under "vendorbox helper" (via item_name), while source/bundle_id/folder_name
+    # do not start with "vendorbox " — so matching depends strictly on scanning real child dirs.
+    snap = {
+        "application_inventory": [
+            {
+                "display_name": "HelperTool",
+                "name": "VendorBox Helper",
+                "installed": True,
+                "running": False,
+                "type": "user_app",
+            }
+        ]
+    }
+    idx = build_ownership_index(snap, now=FIXED_NOW)
+
+    cand_symlink = classify_cache(
+        {"name": "VendorBox", "path": str(vendor_cache), "size_bytes": 200 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand_symlink is not None
+    assert cand_symlink.source is None
+    assert cand_symlink.installed_app is None
+
+    # Control: replacing the symlink with a real child directory resolves ownership
+    symlink_child.unlink()
+    (vendor_cache / "Helper").mkdir()
+    cand_real = classify_cache(
+        {"name": "VendorBox", "path": str(vendor_cache), "size_bytes": 200 * MB},
+        idx,
+        home_dir=str(home),
+        now=FIXED_NOW,
+    )
+    assert cand_real is not None
+    assert cand_real.source == "HelperTool"
+    assert cand_real.installed_app is True
+
+
 def test_classify_developer_cache_tradeoff_and_running_blocker(tmp_path):
     home = _make_home(tmp_path)
     npm_dir = home / ".npm"

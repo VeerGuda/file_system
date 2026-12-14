@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 from Analysis import performance as PF
+from System_Inspector import system_stats as SS
 import fixtures as F
 
 
@@ -52,3 +55,57 @@ def test_analyze_performance_sorted():
                       application_inventory=[inv_item(cpu_percent=40.0)])
     recs = PF.analyze_performance(snap)
     assert [r["severity"] for r in recs] == ["high", "low"]
+
+
+def test_get_system_stats_excludes_inactive_cache_and_computes_available_gb(monkeypatch):
+    fake_vfs = SimpleNamespace(f_blocks=1000, f_frsize=1024 ** 3, f_bavail=400)
+    monkeypatch.setattr(SS, "cpu_usage", lambda: 22.5)
+    monkeypatch.setattr(SS, "disk_usage", lambda: 60.0)
+    monkeypatch.setattr(SS, "uptime", lambda: (4, 5, 6))
+    monkeypatch.setattr(SS.os, "statvfs", lambda path: fake_vfs)
+
+    # total=16, free=1, active=5, inactive=6, wired=2, compressed=1
+    # used = min(16, 5 + 2 + 1) = 8.0 (excludes 6.0 GB inactive file cache)
+    # available = 16.0 - 8.0 = 8.0, used_percent = 50.0%
+    monkeypatch.setattr(SS, "memory_usage", lambda: (16.0, 1.0, 5.0, 6.0, 2.0, 1.0))
+    stats = SS.get_system_stats()
+    mem = stats["memory"]
+    assert mem["total_gb"] == 16.0
+    assert mem["inactive_gb"] == 6.0
+    assert mem["used_gb"] == 8.0
+    assert mem["available_gb"] == 8.0
+    assert mem["used_percent"] == 50.0
+
+    # Clamping when active + wired + compressed > total_gb
+    monkeypatch.setattr(SS, "memory_usage", lambda: (16.0, 0.0, 10.0, 2.0, 5.0, 3.0))
+    stats_clamped = SS.get_system_stats()
+    mem_clamped = stats_clamped["memory"]
+    assert mem_clamped["used_gb"] == 16.0
+    assert mem_clamped["available_gb"] == 0.0
+    assert mem_clamped["used_percent"] == 100.0
+
+
+def test_core_macos_ui_processes_downgraded_and_suppressed_from_startup_warning():
+    assert "WindowServer" in PF.CORE_MACOS_UI_PROCESSES
+    assert "Dock" in PF.CORE_MACOS_UI_PROCESSES
+
+    snap = F.snapshot(application_inventory=[
+        inv_item(name="WindowServer", cpu_percent=45.0, mem_percent=6.0, startup=True),
+        inv_item(name="Dock", cpu_percent=8.0, mem_percent=4.0, startup=True),
+        inv_item(name="Chromium", cpu_percent=40.0, mem_percent=5.0, startup=True),
+    ])
+    recs = PF.analyze_application_resources(snap)
+    by_id = {r["id"]: r for r in recs}
+
+    # WindowServer high CPU -> severity="info", NOT high, and NO startup warning
+    assert "perf-app-high-cpu-windowserver" in by_id
+    assert by_id["perf-app-high-cpu-windowserver"]["severity"] == "info"
+    assert "core macos" in by_id["perf-app-high-cpu-windowserver"]["title"].lower()
+    assert "perf-startup-resource-windowserver" not in by_id
+
+    # Dock startup -> suppressed from auto-starting resource warning
+    assert "perf-startup-resource-dock" not in by_id
+
+    # User app Chromium still triggers high CPU and startup resource warnings
+    assert by_id["perf-app-high-cpu-chromium"]["severity"] == "high"
+    assert by_id["perf-startup-resource-chromium"]["severity"] == "medium"

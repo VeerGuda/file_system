@@ -58,6 +58,33 @@ _INFORMATIONAL_DEFAULT_LIMIT = 5
 _BLOCKED_DEFAULT_LIMIT = 5
 _EVIDENCE_DEFAULT_LIMIT = 3
 
+_INTERNAL_EVIDENCE_PREFIXES: Tuple[str, ...] = (
+    "Score summary:",
+    "Confidence factors:",
+    "Risk factors:",
+    "Benefit factors:",
+    "Actionability factors:",
+    "Disposition ",
+    "Matched cleanup recipe ",
+)
+
+_INVISIBLE_DIRECTIONALITY_CHARS = (
+    "\u061c"
+    "\u200e"
+    "\u200f"
+    "\u202a"
+    "\u202b"
+    "\u202c"
+    "\u202d"
+    "\u202e"
+    "\u2066"
+    "\u2067"
+    "\u2068"
+    "\u2069"
+    "\ufeff"
+)
+_DISPLAY_TRANSLATION_TABLE = str.maketrans("", "", _INVISIBLE_DIRECTIONALITY_CHARS)
+
 
 def format_bytes(bytes_val: Any) -> str:
     """Formats a byte count into a human-readable B, KB, MB, or GB string."""
@@ -101,6 +128,59 @@ def _gb_to_bytes(gb_val: Any) -> int:
 def _extract_bytes(mapping: Dict[str, Any], bytes_key: str, gb_key: str) -> Any:
     raw = mapping.get(bytes_key)
     return raw if raw is not None else _gb_to_bytes(mapping.get(gb_key, 0.0))
+
+
+def _extract_optional_bytes(
+    mapping: Dict[str, Any],
+    bytes_key: str,
+    gb_key: str,
+) -> Optional[int]:
+    """Return a non-negative byte count if bytes_key or gb_key is validly present, else None."""
+    for key, scale in ((bytes_key, 1), (gb_key, 1024 ** 3)):
+        raw = mapping.get(key)
+        if (
+            raw is not None
+            and not isinstance(raw, bool)
+            and isinstance(raw, (int, float))
+            and math.isfinite(float(raw))
+            and float(raw) >= 0.0
+        ):
+            return int(round(float(raw) * scale))
+    return None
+
+
+def _sanitize_display_text(value: Any) -> str:
+    """Strip invisible Unicode directionality/formatting marks for clean terminal alignment."""
+    if value is None:
+        return ""
+    return str(value).translate(_DISPLAY_TRANSLATION_TABLE)
+
+
+def _filter_evidence_for_display(
+    evidence: Optional[Sequence[Any]],
+    show_all: bool = False,
+) -> List[str]:
+    """
+    Filter internal scoring/debug/recipe-URL evidence lines for concise default terminal output.
+    Returns all evidence lines unchanged when show_all=True, and falls back to the first
+    non-empty line if filtering would otherwise hide all explanations.
+    """
+    items = [str(item) for item in (evidence or []) if item is not None]
+    if show_all or not items:
+        return items
+
+    filtered = [
+        note
+        for note in items
+        if note.strip() and not note.lstrip().startswith(_INTERNAL_EVIDENCE_PREFIXES)
+    ]
+    if filtered:
+        return filtered
+
+    for note in items:
+        if note.strip():
+            return [note]
+    return []
 
 
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
@@ -154,12 +234,14 @@ def _format_candidate_label(candidate: Any) -> str:
     category = str(_get_field(candidate, "category", "unknown") or "unknown")
     cat_label = _CATEGORY_LABELS.get(category, category.replace("_", " ").title())
 
-    if isinstance(source, str) and source.strip():
-        name = source.strip()
+    cleaned_source = _sanitize_display_text(source).strip() if isinstance(source, str) else ""
+    if cleaned_source:
+        name = cleaned_source
     elif "://" in target:
-        name = target
+        name = _sanitize_display_text(target).strip()
     else:
-        name = os.path.basename(target.rstrip("/")) or target or "Unknown"
+        raw_name = os.path.basename(target.rstrip("/")) or target or "Unknown"
+        name = _sanitize_display_text(raw_name).strip() or "Unknown"
 
     if cat_label.lower() in name.lower():
         return name
@@ -263,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-vendor-probes",
         action="store_true",
-        help="Skip read-only vendor CLI probes (brew, npm, docker) for faster/offline scans",
+        help="Skip read-only vendor CLI probes (brew, npm, pip, docker) for faster/offline scans",
     )
     return parser
 
@@ -546,16 +628,19 @@ def render_report(
     print_header("1. SYSTEM HEALTH & VITALS")
     mem_used_bytes = _extract_bytes(mem, "used_bytes", "used_gb")
     mem_total_bytes = _extract_bytes(mem, "total_bytes", "total_gb")
+    mem_avail_bytes = _extract_optional_bytes(mem, "available_bytes", "available_gb")
     mem_comp_bytes = _extract_bytes(mem, "compressed_bytes", "compressed_gb")
     disk_used_bytes = _extract_bytes(disk, "used_bytes", "used_gb")
     disk_free_bytes = _extract_bytes(disk, "free_bytes", "free_gb")
 
+    mem_parts = [f"{format_bytes(mem_used_bytes)} used / {format_bytes(mem_total_bytes)} total"]
+    if mem_avail_bytes is not None:
+        mem_parts.append(f"{format_bytes(mem_avail_bytes)} available")
+    mem_parts.append(f"{format_bytes(mem_comp_bytes)} compressed")
+    mem_detail = ", ".join(mem_parts)
+
     print(f"  • CPU Utilization:   {cpu_pct:.1f}%")
-    print(
-        f"  • Memory Usage:      {mem.get('used_percent', 0.0):.1f}% "
-        f"({format_bytes(mem_used_bytes)} used / {format_bytes(mem_total_bytes)} total, "
-        f"{format_bytes(mem_comp_bytes)} compressed)"
-    )
+    print(f"  • Memory Usage:      {mem.get('used_percent', 0.0):.1f}% ({mem_detail})")
     print(
         f"  • Primary Storage:   {disk.get('used_percent', 0.0):.1f}% full "
         f"({format_bytes(disk_used_bytes)} used / {format_bytes(disk_free_bytes)} free)"
@@ -575,7 +660,11 @@ def render_report(
     print("-" * 80)
     app_limit = len(running_sorted) if show_all else 6
     for a in running_sorted[:app_limit]:
-        name = str(a.get("name", "Unknown"))[:26]
+        raw_name = a.get("name")
+        name = (
+            _sanitize_display_text(raw_name if raw_name is not None else "Unknown").strip()[:26]
+            or "Unknown"
+        )
         cpu = f"{a.get('cpu_percent', 0.0):.1f}%"
         mem_str = f"{a.get('mem_percent', 0.0):.1f}%"
         procs = str(a.get("process_count", 1))
@@ -604,10 +693,10 @@ def render_report(
         print(f"\n  {'ACTIVE DAEMON':<35} {'TYPE':<15} {'PID':<8} {'DEVELOPER'}")
         print("  " + "-" * 75)
         for d in active_daemons:
-            label = str(d.get("label", ""))[:33]
+            label = _sanitize_display_text(d.get("label", "")).strip()[:33]
             stype = str(d.get("type", ""))
             pid = str(d.get("pid", "-"))
-            dev = str(d.get("developer", "Unknown"))[:22]
+            dev = _sanitize_display_text(d.get("developer", "Unknown")).strip()[:22]
             print(f"  {label:<35} {stype:<15} {pid:<8} {dev}")
 
     # 4. Storage Hygiene Summary (strictly separated buckets)
@@ -639,7 +728,7 @@ def render_report(
     if perf_findings:
         for i, f in enumerate(perf_findings, 1):
             sev = str(f.get("severity", "info")).upper()
-            title = f.get("title", "")
+            title = _sanitize_display_text(f.get("title", ""))
             reason = f.get("reason", "")
             print(f"  {i}. [{sev}] {title}")
             print(f"     Why: {reason}")
@@ -661,7 +750,10 @@ def render_report(
             risk_str = _format_risk(_get_field(cand, "risk"))
             action_str = _format_action_method(cand)
             target = _get_field(cand, "target", "")
-            evidence = list(_get_field(cand, "evidence", []) or [])
+            evidence = _filter_evidence_for_display(
+                _get_field(cand, "evidence", []),
+                show_all=show_all,
+            )
             ev_items = evidence if show_all else evidence[:_EVIDENCE_DEFAULT_LIMIT]
 
             print(f"  {i}. {label}")
@@ -693,7 +785,10 @@ def render_report(
             risk_str = _format_risk(_get_field(cand, "risk"))
             action_str = _format_action_method(cand)
             target = _get_field(cand, "target", "")
-            evidence = list(_get_field(cand, "evidence", []) or [])
+            evidence = _filter_evidence_for_display(
+                _get_field(cand, "evidence", []),
+                show_all=show_all,
+            )
             ev_items = evidence if show_all else evidence[:1]
 
             if size_bytes > 0 and reclaim_bytes > 0 and size_bytes != reclaim_bytes:
@@ -730,7 +825,10 @@ def render_report(
             label = _format_candidate_label(cand)
             size_bytes = _get_int_field(cand, "size_bytes")
             target = _get_field(cand, "target", "")
-            evidence = list(_get_field(cand, "evidence", []) or [])
+            evidence = _filter_evidence_for_display(
+                _get_field(cand, "evidence", []),
+                show_all=show_all,
+            )
             reason = evidence[0] if evidence else "Informational only; below cleanup threshold."
 
             print(f"  {i}. {label} — Size: {format_bytes(size_bytes)}")
@@ -781,7 +879,7 @@ def render_report(
     if sec_findings:
         for i, s in enumerate(sec_findings, 1):
             sev = str(s.get("severity", "info")).upper()
-            title = s.get("title", "")
+            title = _sanitize_display_text(s.get("title", ""))
             reason = s.get("reason", "")
             print(f"  {i}. [{sev}] {title}")
             print(f"     Detail: {reason}")

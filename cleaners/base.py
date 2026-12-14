@@ -34,6 +34,16 @@ ALLOWED_READONLY_COMMANDS: Dict[str, FrozenSet[Tuple[str, ...]]] = {
         ("system", "df", "--format", "{{json .}}"),
         ("version", "--format", "{{.Server.Version}}"),
     }),
+    "pip": frozenset({
+        ("cache", "dir"),
+        ("cache", "info"),
+        ("--version",),
+    }),
+    "pip3": frozenset({
+        ("cache", "dir"),
+        ("cache", "info"),
+        ("--version",),
+    }),
 }
 
 FORBIDDEN_FLAGS: FrozenSet[str] = frozenset({

@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import os
 import re
+import stat
 from typing import Any, Dict, List, Optional, Tuple
 
 from Analysis.policy import (
@@ -805,6 +806,126 @@ def _is_active_owner(owner: Optional[Dict[str, Any]]) -> bool:
     )
 
 
+def _lookup_vendor_cache_owners(
+    entry_name: str,
+    target_path: str,
+    ownership_index: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Conservatively resolve vendor-grouped cache folders (e.g. ~/Library/Caches/Google)
+    to matching installed or running owner records without following symlinks.
+    """
+    if not ownership_index or not isinstance(entry_name, str):
+        return []
+    vendor_raw = entry_name.strip()
+    vendor_lower = vendor_raw.lower()
+    if (
+        len(vendor_lower) < 2
+        or is_reverse_dns_bundle_id(vendor_raw)
+        or is_apple_bundle_id(vendor_raw)
+    ):
+        return []
+
+    matched: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+
+    def _is_excluded_record(rec: Dict[str, Any]) -> bool:
+        if rec.get("app_type") == "system":
+            return True
+        bid = rec.get("bundle_id")
+        if isinstance(bid, str) and is_apple_bundle_id(bid):
+            return True
+        rec_path = rec.get("_path")
+        if isinstance(rec_path, str) and rec_path.startswith("/System/"):
+            return True
+        return False
+
+    def _add_match(rec: Optional[Dict[str, Any]], require_app: bool = False) -> None:
+        if rec is None or _is_excluded_record(rec):
+            return
+        if not (rec.get("installed") or rec.get("running")):
+            return
+        if require_app and not (rec.get("installed") or rec.get("app_type") == "user_app"):
+            return
+        rid = id(rec)
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            matched.append(rec)
+
+    # 1. Inspect immediate non-symlink child directories (read-only, never following symlinks)
+    if (
+        isinstance(target_path, str)
+        and target_path.strip()
+        and not _has_invalid_path_syntax(target_path)
+    ):
+        scan_path = (
+            os.path.expanduser(target_path)
+            if target_path.startswith("~/")
+            else target_path
+        )
+        try:
+            st = os.lstat(scan_path)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            child_dirs: List[str] = []
+            try:
+                with os.scandir(scan_path) as it:
+                    for child in it:
+                        try:
+                            if not child.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        cname = child.name.strip()
+                        if cname and not cname.startswith("."):
+                            child_dirs.append(cname)
+            except OSError:
+                child_dirs = []
+
+            for cname in sorted(child_dirs, key=str.lower):
+                combined = _lookup_owner(ownership_index, name=f"{vendor_raw} {cname}")
+                if combined is not None:
+                    _add_match(combined)
+                if is_orphan_eligible_bundle_id(cname):
+                    cname_parts = cname.lower().split(".")
+                    if len(cname_parts) >= 3 and cname_parts[1] == vendor_lower:
+                        exact_child = _lookup_owner(ownership_index, name=cname)
+                        if exact_child is not None:
+                            _add_match(exact_child, require_app=True)
+
+    # 2. Match installed/running apps by "<vendor> " name prefix or reverse-DNS vendor segment
+    vendor_prefix = vendor_lower + " "
+    prefix_matches: List[Dict[str, Any]] = []
+    for rec in _unique_owner_records(ownership_index):
+        if _is_excluded_record(rec) or not (rec.get("installed") or rec.get("running")):
+            continue
+        matched_record = False
+        for cand_name in (rec.get("source"), rec.get("_folder_name")):
+            if isinstance(cand_name, str) and cand_name.strip().lower().startswith(vendor_prefix):
+                matched_record = True
+                break
+        if not matched_record:
+            bid = rec.get("bundle_id")
+            if isinstance(bid, str) and bid.strip():
+                bid_lower = bid.strip().lower()
+                if not is_apple_bundle_id(bid_lower):
+                    parts = bid_lower.split(".")
+                    if (
+                        len(parts) >= 3
+                        and parts[0] in _REVERSE_DNS_TLDS
+                        and parts[1] == vendor_lower
+                    ):
+                        matched_record = True
+        if matched_record:
+            prefix_matches.append(rec)
+
+    for rec in sorted(prefix_matches, key=lambda r: (r.get("source") or "").lower()):
+        _add_match(rec)
+
+    return matched
+
+
 def _has_weak_filename_app_match(
     filename: str,
     ownership_index: Dict[str, Dict[str, Any]],
@@ -922,9 +1043,73 @@ def classify_cache(
                 f"Apple bundle identifier '{name}' in ~/Library/Caches is excluded from orphan classification; ownership/running state is unknown."
             )
         else:
-            candidate.add_evidence(
-                f"Cache '{name}' in ~/Library/Caches has unknown ownership; app installation and running state are unknown."
+            vendor_owners = (
+                _lookup_vendor_cache_owners(
+                    name,
+                    _normalize_target_path(target, home_dir=home_dir),
+                    ownership_index,
+                )
+                if owner is None
+                else []
             )
+            if vendor_owners:
+                running_owners = [rec for rec in vendor_owners if rec.get("running")]
+                installed_any = any(bool(rec.get("installed")) for rec in vendor_owners)
+                startup_any = any(bool(rec.get("startup_enabled")) for rec in vendor_owners)
+                last_used_vals = [
+                    rec["last_used_days"]
+                    for rec in vendor_owners
+                    if rec.get("last_used_days") is not None
+                ]
+                min_last_used = min(last_used_vals) if last_used_vals else None
+
+                if running_owners:
+                    running_names = [rec["source"] for rec in running_owners]
+                    candidate.source = (
+                        running_names[0]
+                        if len(running_names) == 1
+                        else f"{name} ({', '.join(running_names[:3])})"
+                    )
+                    candidate.installed_app = installed_any
+                    candidate.app_running = True
+                    candidate.startup_enabled = startup_any
+                    candidate.last_used_days = min_last_used
+                    if len(running_names) == 1:
+                        candidate.add_evidence(
+                            f"Vendor cache folder '{name}' in ~/Library/Caches is associated with "
+                            f"running app '{running_names[0]}'."
+                        )
+                    else:
+                        candidate.add_evidence(
+                            f"Vendor cache folder '{name}' in ~/Library/Caches is associated with "
+                            f"running apps: {', '.join(running_names[:3])}."
+                        )
+                    for rec in running_owners:
+                        _apply_running_cache_blocker(candidate, rec)
+                else:
+                    names = [rec["source"] for rec in vendor_owners]
+                    candidate.installed_app = installed_any
+                    candidate.app_running = False
+                    candidate.startup_enabled = startup_any
+                    candidate.last_used_days = min_last_used
+                    if len(vendor_owners) == 1:
+                        candidate.source = names[0]
+                        candidate.recommended_action = "clear_cache"
+                        candidate.add_evidence(
+                            f"Vendor cache folder '{name}' in ~/Library/Caches is associated with "
+                            f"installed app '{names[0]}' (currently closed); reconstructible application cache."
+                        )
+                    else:
+                        candidate.source = f"{name} ({', '.join(names[:3])})"
+                        candidate.recommended_action = "review"
+                        candidate.add_evidence(
+                            f"Shared vendor cache folder '{name}' in ~/Library/Caches is associated with "
+                            f"multiple installed apps ({', '.join(names[:3])}); review before clearing."
+                        )
+            else:
+                candidate.add_evidence(
+                    f"Cache '{name}' in ~/Library/Caches has unknown ownership; app installation and running state are unknown."
+                )
 
     if is_shipit:
         candidate.add_evidence(

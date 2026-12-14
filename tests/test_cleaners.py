@@ -5,6 +5,7 @@ Strictly read-only unit tests for the Stage C cleaner package:
 - cleaners.base (run_readonly_probe, parse_human_size, measure_directory_bytes)
 - cleaners.homebrew (parse_brew_dry_run_output, inspect_homebrew)
 - cleaners.npm (parse_npm_cache_path, inspect_npm)
+- cleaners.pip (parse_pip_cache_dir, parse_pip_cache_info, inspect_pip)
 - cleaners.docker (parse_docker_system_df, inspect_docker)
 - cleaners.generic_macos (inspect_device_backups, inspect_orphaned_app_support,
   enrich_candidates_with_recipes, build_preview_summary)
@@ -27,6 +28,7 @@ from cleaners import docker as cleaners_docker
 from cleaners import generic_macos as cleaners_macos
 from cleaners import homebrew as cleaners_homebrew
 from cleaners import npm as cleaners_npm
+from cleaners import pip as cleaners_pip
 from cleaners.base import (
     ALLOWED_READONLY_COMMANDS,
     CommandOutput,
@@ -43,6 +45,7 @@ from cleaners.generic_macos import (
 )
 from cleaners.homebrew import inspect_homebrew, parse_brew_dry_run_output
 from cleaners.npm import inspect_npm, parse_npm_cache_path
+from cleaners.pip import inspect_pip, parse_pip_cache_dir, parse_pip_cache_info
 from models.cleanup_candidate import CleanupCandidate
 
 FIXED_NOW = datetime.datetime(2026, 12, 11, 12, 0, 0)
@@ -141,6 +144,12 @@ def _timeout_output(exe, args, timeout=10.0):
         ("docker", ("system", "prune")),
         ("docker", ("system", "prune", "-a", "--volumes")),
         ("docker", ("builder", "prune")),
+        ("pip", ("cache", "purge")),
+        ("pip3", ("cache", "purge")),
+        ("pip", ("cache", "remove", "*")),
+        ("pip3", ("cache", "remove", "requests")),
+        ("pip", ("cache", "info", "--force")),
+        ("pip3", ("cache", "dir", "--force")),
         ("rm", ("-rf", "/")),
         ("sh", ("-c", "echo hi")),
         ("brew", "--cache"),
@@ -291,6 +300,22 @@ def test_all_allowlisted_commands_accepted(monkeypatch):
             res = run_readonly_probe(exe, args)
             assert res.returncode == 0
             assert res.stdout == "ok"
+
+
+@pytest.mark.parametrize("exe", ["pip", "pip3"])
+@pytest.mark.parametrize("args", [("cache", "dir"), ("cache", "info"), ("--version",)])
+def test_pip_allowlisted_readonly_commands_explicitly_accepted(monkeypatch, exe, args):
+    monkeypatch.setattr(cleaners_base.shutil, "which", lambda e: f"/mock/bin/{e}")
+    monkeypatch.setattr(
+        cleaners_base.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="pip-ok", stderr=""),
+    )
+    res = run_readonly_probe(exe, args)
+    assert res.executable == exe
+    assert res.args == args
+    assert res.returncode == 0
+    assert res.stdout == "pip-ok"
 
 
 @pytest.mark.parametrize(
@@ -735,6 +760,354 @@ def test_inspect_npm_protected_path_symlink_and_none_probe(tmp_path):
 
 
 # ===========================================================================
+# 3b. cleaners.pip
+# ===========================================================================
+
+
+def test_parse_pip_cache_dir_valid_and_rejected():
+    assert parse_pip_cache_dir("/Users/u/Library/Caches/pip\n") == "/Users/u/Library/Caches/pip"
+    assert (
+        parse_pip_cache_dir("\n  \x1b[32m/Users/u/.cache/pip\x1b[0m  \nignored line\n")
+        == "/Users/u/.cache/pip"
+    )
+    assert parse_pip_cache_dir("//Users/u/Library/Caches/pip") == "/Users/u/Library/Caches/pip"
+
+    for bad in (
+        "",
+        "   \n  ",
+        "none",
+        "NONE",
+        "null",
+        "NULL",
+        "disabled",
+        "DISABLED",
+        "relative/pip",
+        "./pip",
+        "/Users/u/Library/Caches/pip/../Documents",
+        "/Users/u/../etc/passwd",
+        "/Users/u/Library/Caches/pip\x00evil",
+        "/" + "a" * 4096,
+        "/" + "a" * 20_000,
+        None,
+        123,
+    ):
+        assert parse_pip_cache_dir(bad) is None  # type: ignore[arg-type]
+
+
+def test_parse_pip_cache_info_pip23_and_section_size_formats():
+    pip23_stdout = "\n".join([
+        "Package index page cache location (pip v23.3+): /Users/u/Library/Caches/pip/http-v2",
+        "Package index page cache location (older pips): /Users/u/Library/Caches/pip/http",
+        "Package index page cache size: 120.5 MB",
+        "Number of HTTP files: 1,234",
+        "Locally built wheels location: /Users/u/Library/Caches/pip/wheels",
+        "Locally built wheels size: 45.2 MB",
+        "Number of locally built wheels: 18",
+    ])
+    parsed = parse_pip_cache_info(pip23_stdout)
+    assert parsed == {
+        "http_size_bytes": 120_500_000,
+        "wheels_size_bytes": 45_200_000,
+        "total_reported_bytes": 165_700_000,
+        "files_count": 1_252,
+    }
+
+    section_size_stdout = "\n".join([
+        "\x1b[1mPackage index page cache location:\x1b[0m /Users/u/Library/Caches/pip/http",
+        "Size: 15.0 MiB",
+        "Number of HTTP files: 42",
+        "Locally built wheels location: /Users/u/Library/Caches/pip/wheels",
+        "Size: 5.0 MiB",
+        "Number of wheels: 8",
+    ])
+    parsed_sec = parse_pip_cache_info(section_size_stdout)
+    assert parsed_sec == {
+        "http_size_bytes": 15 * (1024 ** 2),
+        "wheels_size_bytes": 5 * (1024 ** 2),
+        "total_reported_bytes": 20 * (1024 ** 2),
+        "files_count": 50,
+    }
+
+    assert parse_pip_cache_info("") == {
+        "http_size_bytes": None,
+        "wheels_size_bytes": None,
+        "total_reported_bytes": None,
+        "files_count": None,
+    }
+    assert parse_pip_cache_info(None) == {  # type: ignore[arg-type]
+        "http_size_bytes": None,
+        "wheels_size_bytes": None,
+        "total_reported_bytes": None,
+        "files_count": None,
+    }
+
+
+def test_parse_pip_cache_info_30k_char_redos_guard():
+    evil_line = "Package index page cache size: " + ("9" * 30_050) + " MB"
+    assert len(evil_line) > 30_000
+    stdout = evil_line + "\nLocally built wheels size: 2.5 MB\nNumber of locally built wheels: 4\n"
+
+    start = time.perf_counter()
+    parsed = parse_pip_cache_info(stdout)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 0.5
+    assert parsed["http_size_bytes"] is None
+    assert parsed["wheels_size_bytes"] == 2_500_000
+    assert parsed["total_reported_bytes"] == 2_500_000
+    assert parsed["files_count"] == 4
+
+
+def test_inspect_pip_pip3_hit_and_pip_fallback(tmp_path):
+    home = _make_home(tmp_path)
+    pip_cache = home / "Library/Caches/pip"
+    _write_bytes(pip_cache / "http-v2" / "pkg.whl", 4_096)
+
+    info_stdout = "\n".join([
+        "Package index page cache size: 3.0 KB",
+        "Number of HTTP files: 12",
+        "Locally built wheels size: 1.0 KB",
+        "Number of locally built wheels: 3",
+    ])
+
+    # 1. pip3 hit
+    calls_pip3 = []
+
+    def pip3_runner(exe, args):
+        calls_pip3.append((exe, tuple(args)))
+        if (exe, tuple(args)) == ("pip3", ("cache", "dir")):
+            return _ok_output("pip3", args, stdout=f"{pip_cache}\n")
+        if (exe, tuple(args)) == ("pip3", ("cache", "info")):
+            return _ok_output("pip3", args, stdout=info_stdout)
+        raise AssertionError(f"Unexpected probe call: {exe} {args}")
+
+    res = inspect_pip(home_dir=str(home), probe_runner=pip3_runner, min_report_bytes=1_024)
+    assert calls_pip3 == [("pip3", ("cache", "dir")), ("pip3", ("cache", "info"))]
+    assert len(res) == 1
+    cand = res[0]
+    assert cand.id == "vendor-pip-cache"
+    assert cand.target == str(pip_cache)
+    assert cand.target_type == "vendor_resource"
+    assert cand.category == "vendor_managed_cache"
+    assert cand.safety_tier == "A"
+    assert cand.source == "pip"
+    assert cand.size_bytes == 4_096
+    assert cand.estimated_reclaim_bytes == 4_096
+    assert cand.reconstructible is True
+    assert cand.protected is False
+    assert cand.native_cleanup_available is True
+    assert cand.native_cleanup_id == "pip_cache_purge"
+    assert cand.recommended_action == "native_cleanup"
+    ev_blob = " ".join(cand.evidence)
+    assert "'pip3 cache info' details:" in ev_blob
+    assert "pip3 cache purge" in ev_blob
+    assert "15 cached file(s)" in ev_blob
+    assert "pip.pypa.io" in ev_blob
+
+    # 2. pip3 missing -> falls back to pip
+    calls_fallback = []
+
+    def pip_fallback_runner(exe, args):
+        calls_fallback.append((exe, tuple(args)))
+        if exe == "pip3":
+            return _not_found_output(exe, args)
+        if (exe, tuple(args)) == ("pip", ("cache", "dir")):
+            return _ok_output("pip", args, stdout=f"{pip_cache}\n")
+        if (exe, tuple(args)) == ("pip", ("cache", "info")):
+            return _ok_output("pip", args, stdout=info_stdout)
+        raise AssertionError(f"Unexpected probe call: {exe} {args}")
+
+    res_fb = inspect_pip(home_dir=str(home), probe_runner=pip_fallback_runner, min_report_bytes=1_024)
+    assert calls_fallback == [
+        ("pip3", ("cache", "dir")),
+        ("pip", ("cache", "dir")),
+        ("pip", ("cache", "info")),
+    ]
+    assert len(res_fb) == 1
+    assert res_fb[0].safety_tier == "A"
+    assert res_fb[0].native_cleanup_id == "pip_cache_purge"
+    assert "pip cache purge" in " ".join(res_fb[0].evidence)
+
+
+def test_inspect_pip_nonfatal_cache_info_failure_reported_fallback_and_tiny_cache(tmp_path):
+    home = _make_home(tmp_path)
+    pip_cache = home / "Library/Caches/pip"
+    _write_bytes(pip_cache / "wheel.whl", 2_048)
+
+    # 1. Non-fatal `cache info` failure still returns Tier A candidate measured from disk
+    def failing_info_runner(exe, args):
+        if tuple(args) == ("cache", "dir"):
+            return _ok_output("pip3", args, stdout=f"{pip_cache}\n")
+        if tuple(args) == ("cache", "info"):
+            return _ok_output("pip3", args, returncode=1, stderr="ERROR: no such command")
+        raise AssertionError(f"Unexpected: {exe} {args}")
+
+    res_nonfatal = inspect_pip(home_dir=str(home), probe_runner=failing_info_runner, min_report_bytes=1_024)
+    assert len(res_nonfatal) == 1
+    assert res_nonfatal[0].safety_tier == "A"
+    assert res_nonfatal[0].size_bytes == 2_048
+    assert res_nonfatal[0].recommended_action == "native_cleanup"
+
+    # 2. total_reported_bytes fallback when directory is missing/empty on disk (measured_bytes == 0)
+    empty_cache = home / "Library/Caches/pip_virtual"
+
+    def reported_fallback_runner(exe, args):
+        if tuple(args) == ("cache", "dir"):
+            return _ok_output("pip3", args, stdout=f"{empty_cache}\n")
+        if tuple(args) == ("cache", "info"):
+            return _ok_output(
+                "pip3",
+                args,
+                stdout="Package index page cache size: 25.0 MB\nLocally built wheels size: 5.0 MB\n",
+            )
+        raise AssertionError(f"Unexpected: {exe} {args}")
+
+    res_reported = inspect_pip(
+        home_dir=str(home), probe_runner=reported_fallback_runner, min_report_bytes=1_024
+    )
+    assert len(res_reported) == 1
+    assert res_reported[0].size_bytes == 30_000_000
+    assert res_reported[0].estimated_reclaim_bytes == 30_000_000
+    assert "reports" in res_reported[0].evidence[0]
+    assert "'pip3 cache info'" in res_reported[0].evidence[0]
+
+    # 3. Tiny cache below min_report_bytes -> []
+    tiny_cache = home / "Library/Caches/pip_tiny"
+    _write_bytes(tiny_cache / "small.bin", 128)
+    assert (
+        inspect_pip(
+            home_dir=str(home),
+            probe_runner=lambda exe, args: (
+                _ok_output("pip3", args, stdout=f"{tiny_cache}\n")
+                if tuple(args) == ("cache", "dir")
+                else _ok_output("pip3", args, stdout="")
+            ),
+            min_report_bytes=1_024,
+        )
+        == []
+    )
+
+    # 4. Invalid min_report_bytes raises ValueError
+    with pytest.raises(ValueError):
+        inspect_pip(home_dir=str(home), probe_runner=_not_found_output, min_report_bytes=-1)
+    with pytest.raises(ValueError):
+        inspect_pip(home_dir=str(home), probe_runner=_not_found_output, min_report_bytes=True)  # type: ignore[arg-type]
+
+
+def test_inspect_pip_protected_path_and_symlink_blocked_before_measuring(tmp_path, monkeypatch):
+    home = _make_home(tmp_path)
+    protected_dir = home / "Documents" / "pip_cache"
+    _write_bytes(protected_dir / "secret.whl", 8_192)
+
+    measured_calls = []
+
+    def spy_measure(path):
+        measured_calls.append(path)
+        return cleaners_base.measure_directory_bytes(path)
+
+    monkeypatch.setattr(cleaners_pip, "measure_directory_bytes", spy_measure)
+
+    # 1. Direct protected path -> Tier D blocked BEFORE measuring or calling `cache info`
+    probe_calls_direct = []
+
+    def direct_prot_probe(exe, args):
+        probe_calls_direct.append((exe, tuple(args)))
+        return _ok_output("pip3", args, stdout=f"{protected_dir}\n")
+
+    res_prot = inspect_pip(home_dir=str(home), probe_runner=direct_prot_probe, min_report_bytes=512)
+    assert probe_calls_direct == [("pip3", ("cache", "dir"))]
+    assert measured_calls == []
+    assert len(res_prot) == 1
+    c1 = res_prot[0]
+    assert c1.safety_tier == "D"
+    assert c1.protected is True
+    assert c1.disposition == "blocked"
+    assert c1.recommended_action is None
+    assert c1.reconstructible is False
+    assert c1.native_cleanup_available is False
+    assert c1.native_cleanup_id is None
+    assert c1.size_bytes == 0
+    assert c1.estimated_reclaim_bytes == 0
+    assert c1.blockers
+
+    # 2. Symlink to protected path -> Tier D blocked BEFORE measuring
+    sym_prot = home / "Library/Caches/pip_escape"
+    os.symlink(home / "Documents", sym_prot)
+    probe_calls_sym = []
+
+    def sym_prot_probe(exe, args):
+        probe_calls_sym.append((exe, tuple(args)))
+        return _ok_output("pip3", args, stdout=f"{sym_prot}\n")
+
+    res_sym = inspect_pip(home_dir=str(home), probe_runner=sym_prot_probe, min_report_bytes=512)
+    assert probe_calls_sym == [("pip3", ("cache", "dir"))]
+    assert measured_calls == []
+    assert len(res_sym) == 1
+    c2 = res_sym[0]
+    assert c2.safety_tier == "D"
+    assert c2.protected is True
+    assert c2.disposition == "blocked"
+    assert c2.recommended_action is None
+    assert c2.reconstructible is False
+    assert c2.native_cleanup_available is False
+    assert c2.native_cleanup_id is None
+    assert c2.blockers
+
+    # 3. Symlink to unprotected dir -> skipped ([]) without measuring
+    unprot_real = home / "real_pip_cache"
+    _write_bytes(unprot_real / "a.whl", 4_096)
+    sym_unprot = home / "Library/Caches/pip_symlink"
+    os.symlink(unprot_real, sym_unprot)
+    res_unprot_sym = inspect_pip(
+        home_dir=str(home),
+        probe_runner=lambda exe, args: (
+            _ok_output("pip3", args, stdout=f"{sym_unprot}\n")
+            if tuple(args) == ("cache", "dir")
+            else _ok_output("pip3", args, stdout="")
+        ),
+        min_report_bytes=512,
+    )
+    assert res_unprot_sym == []
+    assert measured_calls == []
+
+
+def test_inspect_pip_both_binaries_missing_with_and_without_fallback_dir(tmp_path):
+    home = _make_home(tmp_path)
+
+    # Without ~/Library/Caches/pip -> []
+    assert inspect_pip(home_dir=str(home), probe_runner=_not_found_output, min_report_bytes=512) == []
+
+    # With ~/Library/Caches/pip >= min_report_bytes -> Tier B review
+    fallback = home / "Library/Caches/pip"
+    _write_bytes(fallback / "http-v2" / "pkg.bin", 2_048)
+
+    calls = []
+
+    def both_missing(exe, args):
+        calls.append((exe, tuple(args)))
+        return _not_found_output(exe, args)
+
+    res = inspect_pip(home_dir=str(home), probe_runner=both_missing, min_report_bytes=512)
+    assert calls == [("pip3", ("cache", "dir")), ("pip", ("cache", "dir"))]
+    assert len(res) == 1
+    cand = res[0]
+    assert cand.id == "vendor-pip-cache"
+    assert cand.target == str(fallback)
+    assert cand.safety_tier == "B"
+    assert cand.disposition == "review"
+    assert cand.recommended_action == "review"
+    assert cand.native_cleanup_available is False
+    assert cand.native_cleanup_id is None
+    assert cand.reconstructible is True
+    assert cand.protected is False
+    assert cand.size_bytes == 2_048
+    assert cand.estimated_reclaim_bytes == 2_048
+
+    # Below threshold -> []
+    assert inspect_pip(home_dir=str(home), probe_runner=_not_found_output, min_report_bytes=10_000) == []
+
+
+# ===========================================================================
 # 4. cleaners.docker
 # ===========================================================================
 
@@ -1137,6 +1510,9 @@ def test_cleaners_lazy_package_exports():
         "parse_brew_dry_run_output",
         "inspect_npm",
         "parse_npm_cache_path",
+        "inspect_pip",
+        "parse_pip_cache_dir",
+        "parse_pip_cache_info",
         "inspect_docker",
         "parse_docker_system_df",
         "inspect_device_backups",
@@ -1155,6 +1531,9 @@ def test_cleaners_lazy_package_exports():
     assert cleaners.parse_brew_dry_run_output is cleaners_homebrew.parse_brew_dry_run_output
     assert cleaners.inspect_npm is cleaners_npm.inspect_npm
     assert cleaners.parse_npm_cache_path is cleaners_npm.parse_npm_cache_path
+    assert cleaners.inspect_pip is cleaners_pip.inspect_pip
+    assert cleaners.parse_pip_cache_dir is cleaners_pip.parse_pip_cache_dir
+    assert cleaners.parse_pip_cache_info is cleaners_pip.parse_pip_cache_info
     assert cleaners.inspect_docker is cleaners_docker.inspect_docker
     assert cleaners.parse_docker_system_df is cleaners_docker.parse_docker_system_df
     assert cleaners.inspect_device_backups is cleaners_macos.inspect_device_backups

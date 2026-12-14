@@ -37,6 +37,31 @@ def analyze_orphaned_startup_entries(snapshot):
     return findings
 
 
+_HOMEBREW_EXEC_PREFIXES = (
+    "/opt/homebrew/",
+    "/usr/local/Cellar/",
+    "/usr/local/opt/",
+)
+_HOMEBREW_LABEL_BIN_PREFIX = "/usr/local/bin/"
+
+
+def _is_homebrew_service(label, exec_path):
+    """Return True if a startup service is managed by Homebrew."""
+    is_brew_label = isinstance(label, str) and label.startswith("homebrew.mxcl.")
+    if isinstance(exec_path, str) and exec_path.strip():
+        if "\x00" in exec_path or ".." in exec_path.replace("\\", "/").split("/"):
+            return False
+        norm_path = os.path.normpath(exec_path)
+        if norm_path.startswith("//"):
+            norm_path = "/" + norm_path.lstrip("/")
+        if norm_path.startswith(_HOMEBREW_EXEC_PREFIXES):
+            return True
+        if is_brew_label and norm_path.startswith(_HOMEBREW_LABEL_BIN_PREFIX):
+            return True
+        return False
+    return is_brew_label
+
+
 def analyze_unsigned_background_services(snapshot):
     """
     Identifies startup daemons and launch agents running without a verified
@@ -52,12 +77,19 @@ def analyze_unsigned_background_services(snapshot):
         is_running = entry.get("is_running", False)
 
         if "Unsigned" in dev or "Unknown" in dev:
-            severity = "medium" if is_running else "low"
             status_text = "actively running" if is_running else "registered"
-            reason = (
-                f"Startup service '{label}' is {status_text} from '{exec_path}', but its binary lacks a verified "
-                "Apple or Developer ID code signature."
-            )
+            if _is_homebrew_service(label, exec_path):
+                severity = "info"
+                reason = (
+                    f"Homebrew-managed startup service '{label}' is {status_text} from '{exec_path}'. "
+                    "Homebrew-installed binaries are commonly ad-hoc signed or unsigned by default."
+                )
+            else:
+                severity = "medium" if is_running else "low"
+                reason = (
+                    f"Startup service '{label}' is {status_text} from '{exec_path}', but its binary lacks a verified "
+                    "Apple or Developer ID code signature."
+                )
             findings.append(create_recommendation(
                 rec_id=f"sec-unsigned-startup-{label.lower().replace('.', '-')}",
                 category="security",

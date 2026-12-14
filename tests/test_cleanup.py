@@ -115,7 +115,12 @@ def _cmd_out(executable: str, args, stdout: str = "", returncode: int = 0, not_f
     )
 
 
-def _mock_vendor_probe_runner(brew_cache_path: str, npm_cache_path: str, docker_ndjson: str):
+def _mock_vendor_probe_runner(
+    brew_cache_path: str,
+    npm_cache_path: str,
+    docker_ndjson: str,
+    pip_cache_path: str = None,
+):
     calls = []
 
     def runner(executable, args):
@@ -134,6 +139,21 @@ def _mock_vendor_probe_runner(brew_cache_path: str, npm_cache_path: str, docker_
             )
         if executable == "npm" and args_tuple == ("config", "get", "cache"):
             return _cmd_out("npm", args_tuple, stdout=f"{npm_cache_path}\n")
+        if pip_cache_path is not None and executable == "pip3" and args_tuple == ("cache", "dir"):
+            return _cmd_out("pip3", args_tuple, stdout=f"{pip_cache_path}\n")
+        if pip_cache_path is not None and executable == "pip3" and args_tuple == ("cache", "info"):
+            return _cmd_out(
+                "pip3",
+                args_tuple,
+                stdout=(
+                    f"Package index page cache location (pip v23.3+): {pip_cache_path}/http-v2\n"
+                    "Package index page cache size: 180.0 MB\n"
+                    "Number of HTTP files: 320\n"
+                    f"Locally built wheels location: {pip_cache_path}/wheels\n"
+                    "Locally built wheels size: 70.0 MB\n"
+                    "Number of locally built wheels: 14\n"
+                ),
+            )
         if executable == "docker" and args_tuple == ("system", "df", "--format", "{{json .}}"):
             return _cmd_out("docker", args_tuple, stdout=docker_ndjson)
         return _cmd_out(executable, args_tuple, not_found=True)
@@ -180,11 +200,13 @@ def test_cleanup_intelligence_empty_snapshot(tmp_path, empty_snap):
 def test_cleanup_intelligence_mocked_vendor_probes_and_previews(tmp_path):
     brew_cache = tmp_path / "Library" / "Caches" / "Homebrew"
     npm_cache = tmp_path / ".npm"
+    pip_cache = tmp_path / "Library" / "Caches" / "pip"
     _make_sized_file(brew_cache / "downloads" / "pkg.tar.gz", 700 * MB)
     _make_sized_file(npm_cache / "_cacache" / "blob.bin", 300 * MB)
+    _make_sized_file(pip_cache / "http-v2" / "pkg.whl", 250 * MB)
 
     runner, calls = _mock_vendor_probe_runner(
-        str(brew_cache), str(npm_cache), _sample_docker_ndjson()
+        str(brew_cache), str(npm_cache), _sample_docker_ndjson(), pip_cache_path=str(pip_cache)
     )
 
     result = CL.analyze_cleanup_intelligence(
@@ -196,17 +218,20 @@ def test_cleanup_intelligence_mocked_vendor_probes_and_previews(tmp_path):
         now=datetime.datetime(2026, 12, 14),
     )
 
-    # Confirm mocked probe_runner was invoked for brew, npm, and docker
+    # Confirm mocked probe_runner was invoked for brew, npm, pip3, and docker
     probed_exes = {exe for exe, _ in calls}
-    assert probed_exes == {"brew", "npm", "docker"}
+    assert probed_exes == {"brew", "npm", "pip3", "docker"}
 
     actionable_ids = {c.id for c in result["actionable"]}
     review_ids = {c.id for c in result["review"]}
     blocked_ids = {c.id for c in result["blocked"]}
 
-    assert {"vendor-homebrew-cleanup", "vendor-npm-cache", "vendor-docker-build-cache"}.issubset(
-        actionable_ids
-    )
+    assert {
+        "vendor-homebrew-cleanup",
+        "vendor-npm-cache",
+        "vendor-pip-cache",
+        "vendor-docker-build-cache",
+    }.issubset(actionable_ids)
     assert {"vendor-docker-images", "vendor-docker-containers"}.issubset(review_ids)
     assert "vendor-docker-volumes" in blocked_ids
     assert "vendor-docker-volumes" not in actionable_ids
@@ -222,29 +247,35 @@ def test_cleanup_intelligence_mocked_vendor_probes_and_previews(tmp_path):
     assert preview_by_target["docker://build_cache"]["planned_command"] == ["docker", "builder", "prune"]
     assert preview_by_target[str(brew_cache)]["planned_command"] == ["brew", "cleanup"]
     assert preview_by_target[str(npm_cache)]["planned_command"] == ["npm", "cache", "verify"]
+    assert preview_by_target[str(pip_cache)]["uses_native_vendor_tooling"] is True
+    assert preview_by_target[str(pip_cache)]["planned_command"] == ["pip3", "cache", "purge"]
 
 
 def test_cleanup_intelligence_vendor_dedup_supersedes_generic_caches(tmp_path):
     brew_cache = tmp_path / "Library" / "Caches" / "Homebrew"
     npm_cache = tmp_path / ".npm"
+    pip_cache = tmp_path / "Library" / "Caches" / "pip"
     _make_sized_file(brew_cache / "downloads" / "pkg.tar.gz", 700 * MB)
     _make_sized_file(npm_cache / "_cacache" / "blob.bin", 450 * MB)
+    _make_sized_file(pip_cache / "http-v2" / "pkg.whl", 250 * MB)
 
     runner, _ = _mock_vendor_probe_runner(
-        str(brew_cache), str(npm_cache), ""
+        str(brew_cache), str(npm_cache), "", pip_cache_path=str(pip_cache)
     )
 
-    # Snapshot contains generic developer_cache (~/.npm) AND generic cache (~/Library/Caches/Homebrew)
-    # on the same canonical paths (using tilde & absolute forms).
+    # Snapshot contains generic developer_cache (~/.npm, ~/Library/Caches/pip) AND generic cache
+    # (~/Library/Caches/Homebrew, ~/Library/Caches/pip) on the same canonical paths.
     snap = {
         "system": F.system_data(),
         "files": {
             "developer_caches": [
                 {"name": "npm Cache", "path": "~/.npm", "size_bytes": 450 * MB},
                 {"name": "Homebrew Cache", "path": str(brew_cache), "size_bytes": 700 * MB},
+                {"name": "pip Cache", "path": "~/Library/Caches/pip", "size_bytes": 250 * MB},
             ],
             "caches": [
                 {"name": "Homebrew", "path": "~/Library/Caches/Homebrew", "size_bytes": 700 * MB},
+                {"name": "pip", "path": str(pip_cache), "size_bytes": 250 * MB},
             ],
         },
     }
@@ -266,6 +297,7 @@ def test_cleanup_intelligence_vendor_dedup_supersedes_generic_caches(tmp_path):
 
     brew_key = CL._canonical_target_key(str(brew_cache), home_dir=str(tmp_path))
     npm_key = CL._canonical_target_key(str(npm_cache), home_dir=str(tmp_path))
+    pip_key = CL._canonical_target_key(str(pip_cache), home_dir=str(tmp_path))
 
     assert len(by_canonical[brew_key]) == 1
     assert by_canonical[brew_key][0].id == "vendor-homebrew-cleanup"
@@ -276,6 +308,12 @@ def test_cleanup_intelligence_vendor_dedup_supersedes_generic_caches(tmp_path):
     assert by_canonical[npm_key][0].id == "vendor-npm-cache"
     assert by_canonical[npm_key][0].category == "vendor_managed_cache"
     assert by_canonical[npm_key][0].recommended_action == "native_cleanup"
+
+    assert len(by_canonical[pip_key]) == 1
+    assert by_canonical[pip_key][0].id == "vendor-pip-cache"
+    assert by_canonical[pip_key][0].category == "vendor_managed_cache"
+    assert by_canonical[pip_key][0].recommended_action == "native_cleanup"
+    assert by_canonical[pip_key][0].native_cleanup_id == "pip_cache_purge"
 
 
 def test_cleanup_intelligence_device_backup_supersedes_app_support(tmp_path):

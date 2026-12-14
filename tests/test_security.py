@@ -58,3 +58,84 @@ def test_analyze_security_sorted():
     sev = [order[r["severity"]] for r in recs]
     assert sev == sorted(sev, reverse=True)
     assert recs[0]["severity"] == "high"
+
+
+def test_homebrew_unsigned_services_downgraded_to_info_while_traversal_and_spoofing_stay_medium():
+    snap = F.snapshot(startup_entries=[
+        # Legitimate Homebrew services -> downgraded to "info"
+        F.startup_entry(
+            label="com.user.node",
+            executable="/opt/homebrew/bin/node",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.redis",
+            executable="/usr/local/opt/redis/bin/redis-server",
+            developer="Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.postgresql",
+            executable="/usr/local/Cellar/postgresql/16/bin/postgres",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.nginx",
+            executable="/usr/local/bin/nginx",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.noexec",
+            executable=None,
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        # Path traversal & spoofed labels -> MUST remain "medium"
+        F.startup_entry(
+            label="com.evil.traversal",
+            executable="/opt/homebrew/../../tmp/evil",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.evil",
+            executable="/Users/victim/.hidden/evil",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="homebrew.mxcl.bin-traversal",
+            executable="/usr/local/bin/../../tmp/evil",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+        F.startup_entry(
+            label="com.nonbrew.localbin",
+            executable="/usr/local/bin/evil",
+            developer="Unknown / Unsigned",
+            is_running=True,
+        ),
+    ])
+
+    by_id = {r["id"]: r for r in SE.analyze_unsigned_background_services(snap)}
+
+    for rec_id in (
+        "sec-unsigned-startup-com-user-node",
+        "sec-unsigned-startup-homebrew-mxcl-redis",
+        "sec-unsigned-startup-homebrew-mxcl-postgresql",
+        "sec-unsigned-startup-homebrew-mxcl-nginx",
+        "sec-unsigned-startup-homebrew-mxcl-noexec",
+    ):
+        assert by_id[rec_id]["severity"] == "info"
+        assert "homebrew" in by_id[rec_id]["reason"].lower()
+
+    for rec_id in (
+        "sec-unsigned-startup-com-evil-traversal",
+        "sec-unsigned-startup-homebrew-mxcl-evil",
+        "sec-unsigned-startup-homebrew-mxcl-bin-traversal",
+        "sec-unsigned-startup-com-nonbrew-localbin",
+    ):
+        assert by_id[rec_id]["severity"] == "medium"

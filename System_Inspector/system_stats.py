@@ -85,6 +85,11 @@ def get_system_stats():
     disk_pct = disk_usage()
     days, hours, minutes = uptime()
 
+    total_gb, free_gb, active_gb, inactive_gb, wired_gb, compressed_gb = mem_tuple
+    used_gb = min(total_gb, active_gb + wired_gb + compressed_gb)
+    available_gb = max(0.0, total_gb - used_gb)
+    used_percent = round((used_gb / total_gb) * 100, 2) if total_gb > 0 else 0.0
+
     vfs = os.statvfs("/")
     disk_total_bytes = vfs.f_blocks * vfs.f_frsize
     disk_free_bytes = vfs.f_bavail * vfs.f_frsize
@@ -93,14 +98,15 @@ def get_system_stats():
     return {
         "cpu_percent": round(cpu, 2) if cpu is not None else 0.0,
         "memory": {
-            "total_gb": round(mem_tuple[0], 2),
-            "free_gb": round(mem_tuple[1], 2),
-            "active_gb": round(mem_tuple[2], 2),
-            "inactive_gb": round(mem_tuple[3], 2),
-            "wired_gb": round(mem_tuple[4], 2),
-            "compressed_gb": round(mem_tuple[5], 2),
-            "used_gb": round(mem_tuple[0] - mem_tuple[1], 2),
-            "used_percent": round(((mem_tuple[0] - mem_tuple[1]) / mem_tuple[0]) * 100, 2) if mem_tuple[0] > 0 else 0.0
+            "total_gb": round(total_gb, 2),
+            "free_gb": round(free_gb, 2),
+            "active_gb": round(active_gb, 2),
+            "inactive_gb": round(inactive_gb, 2),
+            "wired_gb": round(wired_gb, 2),
+            "compressed_gb": round(compressed_gb, 2),
+            "used_gb": round(used_gb, 2),
+            "available_gb": round(available_gb, 2),
+            "used_percent": used_percent
         },
         "disk": {
             "total_bytes": disk_total_bytes,

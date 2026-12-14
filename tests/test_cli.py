@@ -175,6 +175,138 @@ def test_format_bytes(raw, expected):
     assert cli.format_bytes(raw) == expected
 
 
+def test_filter_evidence_for_display_hides_internal_lines_and_falls_back():
+    lines = [
+        "pip cache directory at /Users/u/Library/Caches/pip currently uses 250.0 MiB.",
+        "Score summary: confidence=0.92, risk=0.12, benefit=0.60, actionability=0.78",
+        "Confidence factors: reconstructible=+0.20",
+        "Risk factors: tier_a=+0.10",
+        "Benefit factors: size=+0.50",
+        "Actionability factors: native=+0.30",
+        "Disposition actionable: passed all gates.",
+        "Matched cleanup recipe pip_cache_purge (https://pip.pypa.io/en/stable/cli/pip_cache/)",
+        "Tradeoff: clearing pip caches increases future download times.",
+    ]
+
+    default_out = cli._filter_evidence_for_display(lines, show_all=False)
+    assert default_out == [
+        "pip cache directory at /Users/u/Library/Caches/pip currently uses 250.0 MiB.",
+        "Tradeoff: clearing pip caches increases future download times.",
+    ]
+
+    all_out = cli._filter_evidence_for_display(lines, show_all=True)
+    assert all_out == lines
+
+    # When all lines match internal prefixes, falls back to the first non-empty line
+    only_internal = [
+        "   ",
+        "Score summary: confidence=0.80",
+        "Confidence factors: x=+0.1",
+        "Matched cleanup recipe macos_standard_caches",
+    ]
+    assert cli._filter_evidence_for_display(only_internal, show_all=False) == [
+        "Score summary: confidence=0.80"
+    ]
+    assert cli._filter_evidence_for_display([], show_all=False) == []
+    assert cli._filter_evidence_for_display(None, show_all=False) == []
+
+
+def test_render_report_evidence_filtering_unicode_stripping_and_available_memory(tmp_path, capsys):
+    snap, _, _, _ = _make_local_snapshot(tmp_path)
+
+    raw_target = "/Users/u/Library/Caches/\u200eWhatsApp"
+    cand = _make_candidate(
+        1,
+        "actionable",
+        source="\u200eWhatsApp",
+        category="cache",
+        target=raw_target,
+        evidence=[
+            "Located in standard ~/Library/Caches for WhatsApp.",
+            "Score summary: confidence=0.92, risk=0.12",
+            "Confidence factors: verified=+0.30",
+            "Matched cleanup recipe macos_standard_caches",
+        ],
+    )
+    intelligence = {
+        "actionable": [cand],
+        "review": [],
+        "informational": [],
+        "blocked": [],
+        "summary": {
+            "actionable_count": 1,
+            "review_count": 0,
+            "informational_count": 0,
+            "blocked_count": 0,
+            "actionable_reclaim_bytes": cand.estimated_reclaim_bytes,
+            "review_reclaim_bytes": 0,
+            "total_candidates": 1,
+        },
+    }
+
+    # 1. Section 1 WITHOUT available_gb preserves existing format, default hides internal evidence,
+    #    heading strips \u200e while raw Target: path preserves \u200e intact.
+    snap["system"]["memory"] = {
+        "used_percent": 62.0,
+        "compressed_gb": 1.5,
+        "total_gb": 16.0,
+        "used_gb": 9.9,
+    }
+    cli.render_report(
+        snap,
+        perf_findings=[],
+        cleanup_findings=[],
+        sec_findings=[],
+        intelligence=intelligence,
+        show_all=False,
+        dry_run=False,
+        home_dir=str(tmp_path),
+    )
+    out_default = capsys.readouterr().out
+
+    # Section 1 without available_gb omits "available"
+    mem_line_no_avail = next(
+        line for line in out_default.splitlines() if "Memory Usage:" in line
+    )
+    assert "available" not in mem_line_no_avail
+    assert "used / 16.00 GB total, 1.50 GB compressed" in mem_line_no_avail
+
+    # Heading strips \u200e while Target preserves raw path intact
+    assert "  1. WhatsApp (Application Cache)" in out_default
+    assert "  1. \u200eWhatsApp" not in out_default
+    assert f"     Target:          {raw_target}" in out_default
+
+    # Internal evidence hidden in default mode
+    assert "Located in standard ~/Library/Caches for WhatsApp." in out_default
+    assert "Score summary:" not in out_default
+    assert "Confidence factors:" not in out_default
+    assert "Matched cleanup recipe" not in out_default
+
+    # 2. Section 1 WITH available_gb renders available memory, and show_all=True shows internal lines
+    snap["system"]["memory"]["available_gb"] = 6.1
+    cli.render_report(
+        snap,
+        perf_findings=[],
+        cleanup_findings=[],
+        sec_findings=[],
+        intelligence=intelligence,
+        show_all=True,
+        dry_run=False,
+        home_dir=str(tmp_path),
+    )
+    out_with_avail = capsys.readouterr().out
+
+    mem_line_avail = next(
+        line for line in out_with_avail.splitlines() if "Memory Usage:" in line
+    )
+    assert "6.10 GB available" in mem_line_avail
+    assert "used / 16.00 GB total, 6.10 GB available, 1.50 GB compressed" in mem_line_avail
+
+    assert "Score summary: confidence=0.92, risk=0.12" in out_with_avail
+    assert "Confidence factors: verified=+0.30" in out_with_avail
+    assert "Matched cleanup recipe macos_standard_caches" in out_with_avail
+
+
 # ===========================================================================
 # run_diagnostics
 # ===========================================================================
