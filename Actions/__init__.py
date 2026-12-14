@@ -1,5 +1,6 @@
 """
-Actions package: structured, validated cleanup action models, planner, and validator.
+Actions package: structured, validated cleanup action models, planner, validator,
+history storage, and reversible executor.
 """
 
 import importlib
@@ -13,8 +14,8 @@ from Actions.models import (
     ValidationResult,
 )
 
-# Lazily resolve planner/validator exports so importing Actions.models from
-# models.cleanup_candidate or Analysis.recipes never triggers a circular import.
+# Lazily resolve planner/validator/history/executor exports so importing Actions.models
+# from models.cleanup_candidate or Analysis.recipes never triggers a circular import.
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "EXECUTABLE_ACTION_TYPES": ("Actions.validator", "EXECUTABLE_ACTION_TYPES"),
     "validate_action": ("Actions.validator", "validate_action"),
@@ -22,10 +23,19 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "plan_actions": ("Actions.planner", "plan_actions"),
     "format_dry_run_preview": ("Actions.planner", "format_dry_run_preview"),
     "preview_action": ("Actions.planner", "preview_action"),
+    "ALLOWED_NATIVE_CLEANUP_COMMANDS": ("Actions.executor", "ALLOWED_NATIVE_CLEANUP_COMMANDS"),
+    "execute_action": ("Actions.executor", "execute_action"),
+    "get_history_path": ("Actions.history", "get_history_path"),
+    "load_history": ("Actions.history", "load_history"),
+    "append_history_record": ("Actions.history", "append_history_record"),
+    "get_record_by_id": ("Actions.history", "get_record_by_id"),
+    "get_last_reversible_record": ("Actions.history", "get_last_reversible_record"),
+    "mark_record_undone": ("Actions.history", "mark_record_undone"),
 }
 
 __all__ = [
     "ALLOWED_ACTION_TYPES",
+    "ALLOWED_NATIVE_CLEANUP_COMMANDS",
     "EXECUTABLE_ACTION_TYPES",
     "VALID_RISK_LEVELS",
     "ProposedAction",
@@ -36,6 +46,13 @@ __all__ = [
     "plan_actions",
     "format_dry_run_preview",
     "preview_action",
+    "execute_action",
+    "get_history_path",
+    "load_history",
+    "append_history_record",
+    "get_record_by_id",
+    "get_last_reversible_record",
+    "mark_record_undone",
 ]
 
 

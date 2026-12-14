@@ -10,17 +10,27 @@ import pytest
 import Actions
 from Actions import (
     ALLOWED_ACTION_TYPES,
+    ALLOWED_NATIVE_CLEANUP_COMMANDS,
     EXECUTABLE_ACTION_TYPES,
     VALID_RISK_LEVELS,
     ActionResult,
     ProposedAction,
     ValidationResult,
+    append_history_record,
+    execute_action,
     format_dry_run_preview,
+    get_history_path,
+    get_last_reversible_record,
+    get_record_by_id,
+    load_history,
+    mark_record_undone,
     plan_action_from_candidate,
     plan_actions,
     preview_action,
     validate_action,
 )
+from Actions import executor as action_executor
+from Actions import history as action_history
 from Actions import models as action_models
 from Actions import planner as action_planner
 from Actions import validator as action_validator
@@ -45,6 +55,7 @@ def _make_action(**overrides) -> ProposedAction:
 def test_package_exports():
     expected_all = {
         "ALLOWED_ACTION_TYPES",
+        "ALLOWED_NATIVE_CLEANUP_COMMANDS",
         "EXECUTABLE_ACTION_TYPES",
         "VALID_RISK_LEVELS",
         "ProposedAction",
@@ -55,9 +66,17 @@ def test_package_exports():
         "plan_actions",
         "format_dry_run_preview",
         "preview_action",
+        "execute_action",
+        "get_history_path",
+        "load_history",
+        "append_history_record",
+        "get_record_by_id",
+        "get_last_reversible_record",
+        "mark_record_undone",
     }
     assert set(Actions.__all__) == expected_all
     assert Actions.ALLOWED_ACTION_TYPES is action_models.ALLOWED_ACTION_TYPES
+    assert Actions.ALLOWED_NATIVE_CLEANUP_COMMANDS is action_executor.ALLOWED_NATIVE_CLEANUP_COMMANDS
     assert Actions.EXECUTABLE_ACTION_TYPES is action_validator.EXECUTABLE_ACTION_TYPES
     assert Actions.VALID_RISK_LEVELS is action_models.VALID_RISK_LEVELS
     assert Actions.ProposedAction is action_models.ProposedAction
@@ -68,6 +87,13 @@ def test_package_exports():
     assert Actions.plan_actions is action_planner.plan_actions
     assert Actions.format_dry_run_preview is action_planner.format_dry_run_preview
     assert Actions.preview_action is action_planner.preview_action
+    assert Actions.execute_action is action_executor.execute_action
+    assert Actions.get_history_path is action_history.get_history_path
+    assert Actions.load_history is action_history.load_history
+    assert Actions.append_history_record is action_history.append_history_record
+    assert Actions.get_record_by_id is action_history.get_record_by_id
+    assert Actions.get_last_reversible_record is action_history.get_last_reversible_record
+    assert Actions.mark_record_undone is action_history.mark_record_undone
     assert expected_all.issubset(set(dir(Actions)))
     with pytest.raises(AttributeError):
         _ = getattr(Actions, "nonexistent_symbol")
