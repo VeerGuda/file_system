@@ -2,50 +2,516 @@
 """
 main.py
 
-Central Orchestrator and Diagnostic CLI for the File Cleanup / System Inspector.
-Coordinates all system collectors, executes the unified analysis engine,
-and generates structured executive diagnostic reports.
+Central Orchestrator and Strictly Read-Only Diagnostic CLI for the
+File Cleanup / System Inspector (macOS Prototype).
+
+Coordinates system collectors, executes the analysis and cleanup intelligence
+pipelines, plans and validates dry-run previews, and renders structured
+executive terminal or JSON reports without mutating the filesystem or
+executing cleanup commands.
 """
 
-import sys
-import os
-import json
 import argparse
+import json
+import math
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Add workspace directory to sys.path
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
-from models.snapshot import build_snapshot, save_snapshot_json
-from models.recommendation import sort_recommendations, filter_by_category
+from Actions.models import ActionResult, ProposedAction, ValidationResult
+from Actions.planner import _build_preview_result, format_dry_run_preview, plan_actions
+from Actions.validator import validate_action
+from Analysis.cleanup import analyze_cleanup, analyze_cleanup_intelligence
 from Analysis.performance import analyze_performance
-from Analysis.cleanup import analyze_cleanup
+from Analysis.policy import DEFAULT_POLICY, PolicyConfig
+from Analysis.recipes import get_recipe
 from Analysis.security import analyze_security
+from models.recommendation import sort_recommendations
+from models.snapshot import build_snapshot
+
+_CATEGORY_LABELS: Dict[str, str] = {
+    "vendor_managed_cache": "Vendor Cache",
+    "developer_cache": "Developer Cache",
+    "orphaned_cache": "Orphaned Cache",
+    "cache": "Application Cache",
+    "installer": "Leftover Installer",
+    "temporary": "Temporary Data",
+    "log": "Log Files",
+    "trash": "Trash",
+    "archive": "Archive",
+    "startup_item": "Startup Item",
+    "installed_app": "Installed App",
+    "app_support": "Application Support",
+    "device_backup": "Device Backup",
+    "cloud_backed": "Cloud-Backed Data",
+    "personal_file": "Personal File",
+    "unknown": "Item",
+}
+
+_REVIEW_DEFAULT_LIMIT = 6
+_INFORMATIONAL_DEFAULT_LIMIT = 5
+_BLOCKED_DEFAULT_LIMIT = 5
+_EVIDENCE_DEFAULT_LIMIT = 3
 
 
-def format_bytes(bytes_val):
-    """Formats bytes into human-readable MB or GB string."""
-    if bytes_val >= 1024 ** 3:
-        return f"{bytes_val / (1024 ** 3):.2f} GB"
-    elif bytes_val >= 1024 ** 2:
-        return f"{bytes_val / (1024 ** 2):.1f} MB"
-    elif bytes_val >= 1024:
-        return f"{bytes_val / 1024:.1f} KB"
-    return f"{bytes_val} B"
+def format_bytes(bytes_val: Any) -> str:
+    """Formats a byte count into a human-readable B, KB, MB, or GB string."""
+    if bytes_val is None or isinstance(bytes_val, bool):
+        return "0 B"
+    try:
+        val = float(bytes_val)
+    except (TypeError, ValueError):
+        return "0 B"
+    if not math.isfinite(val) or val <= 0:
+        return "0 B"
+    if val >= 1024 ** 3:
+        return f"{val / (1024 ** 3):.2f} GB"
+    if val >= 1024 ** 2:
+        return f"{val / (1024 ** 2):.1f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.1f} KB"
+    return f"{int(round(val))} B"
 
 
-def print_header(title, width=80):
+def _scaled_to_bytes(val: Any, multiplier: int) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(fval) or fval <= 0:
+        return 0
+    return int(round(fval * multiplier))
+
+
+def _mb_to_bytes(mb_val: Any) -> int:
+    return _scaled_to_bytes(mb_val, 1024 ** 2)
+
+
+def _gb_to_bytes(gb_val: Any) -> int:
+    return _scaled_to_bytes(gb_val, 1024 ** 3)
+
+
+def _extract_bytes(mapping: Dict[str, Any], bytes_key: str, gb_key: str) -> Any:
+    raw = mapping.get(bytes_key)
+    return raw if raw is not None else _gb_to_bytes(mapping.get(gb_key, 0.0))
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _get_int_field(obj: Any, name: str, default: int = 0) -> int:
+    val = _get_field(obj, name, default)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    if not math.isfinite(float(val)) or val < 0:
+        return default
+    return int(round(val))
+
+
+def _format_confidence(score: Any) -> str:
+    if score is None or isinstance(score, bool) or not isinstance(score, (int, float)):
+        return "Unknown"
+    fval = float(score)
+    if not math.isfinite(fval):
+        return "Unknown"
+    if fval >= 0.85:
+        level = "High"
+    elif fval >= 0.50:
+        level = "Medium"
+    else:
+        level = "Low"
+    return f"{level} ({fval:.2f})"
+
+
+def _format_risk(score: Any) -> str:
+    if score is None or isinstance(score, bool) or not isinstance(score, (int, float)):
+        return "Unknown"
+    fval = float(score)
+    if not math.isfinite(fval):
+        return "Unknown"
+    if fval <= 0.25:
+        level = "Low"
+    elif fval <= 0.60:
+        level = "Medium"
+    else:
+        level = "High"
+    return f"{level} ({fval:.2f})"
+
+
+def _format_candidate_label(candidate: Any) -> str:
+    source = _get_field(candidate, "source")
+    target = str(_get_field(candidate, "target", "") or "")
+    category = str(_get_field(candidate, "category", "unknown") or "unknown")
+    cat_label = _CATEGORY_LABELS.get(category, category.replace("_", " ").title())
+
+    if isinstance(source, str) and source.strip():
+        name = source.strip()
+    elif "://" in target:
+        name = target
+    else:
+        name = os.path.basename(target.rstrip("/")) or target or "Unknown"
+
+    if cat_label.lower() in name.lower():
+        return name
+    return f"{name} ({cat_label})"
+
+
+def _format_action_method(candidate: Any) -> str:
+    action = _get_field(candidate, "recommended_action")
+    native_id = _get_field(candidate, "native_cleanup_id")
+    category = _get_field(candidate, "category")
+
+    if action == "native_cleanup":
+        recipe = get_recipe(native_id) if isinstance(native_id, str) and native_id else None
+        if recipe is not None and recipe.native_cleanup_command:
+            cmd = " ".join(recipe.native_cleanup_command)
+            return f"Vendor-native cleanup ({cmd})"
+        return "Vendor-native cleanup"
+    if action == "move_to_trash":
+        return "Move to Trash"
+    if action == "clear_cache":
+        return "Clear cache"
+    if action == "quarantine_file":
+        return "Quarantine file"
+    if action == "disable_startup":
+        return "Disable startup item"
+    if action == "open_native_management":
+        return "Review using native management"
+    if action == "offload":
+        return "Consider offloading"
+    if action == "archive":
+        return "Consider archiving"
+    if action == "review":
+        if category == "installed_app":
+            return "Consider uninstalling"
+        if category == "trash":
+            return "Review Trash (empty manually if ready)"
+        return "Review"
+    if action is None:
+        return "No cleanup action recommended"
+    return str(action).replace("_", " ").capitalize()
+
+
+def print_header(title: str, width: int = 80) -> None:
     """Prints a section header."""
     print("\n" + "=" * width)
     print(f" {title}")
     print("=" * width)
 
 
-def render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_all=False):
+def _print_sub_header(title: str, width: int = 76) -> None:
+    print(f"\n  {title}")
+    print("  " + "-" * width)
+
+
+def _emit_progress(stream: Optional[Any], message: str) -> None:
+    if stream is not None:
+        stream.write(f"{message}\n")
+        stream.flush()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for the strictly read-only diagnostic tool."""
+    parser = argparse.ArgumentParser(
+        description="System Cleanup & Diagnostics Engine (macOS Prototype — strictly read-only)"
+    )
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="Run system diagnostics and cleanup intelligence scan (default behavior)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Preview validated read-only cleanup actions for actionable candidates "
+            "without modifying any files"
+        ),
+    )
+    parser.add_argument(
+        "--all",
+        "-a",
+        action="store_true",
+        help="Show all candidates in every section without truncation",
+    )
+    parser.add_argument(
+        "--json",
+        "-j",
+        action="store_true",
+        help=(
+            "Print complete report, cleanup intelligence buckets, previews, "
+            "planned actions, and dry-run results as structured JSON"
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        type=str,
+        default=None,
+        help="Save complete diagnostic report to a JSON file",
+    )
+    parser.add_argument(
+        "--no-vendor-probes",
+        action="store_true",
+        help="Skip read-only vendor CLI probes (brew, npm, docker) for faster/offline scans",
+    )
+    return parser
+
+
+def run_diagnostics(
+    snapshot: Optional[Dict[str, Any]] = None,
+    *,
+    include_vendor_probes: bool = True,
+    include_local_inspections: bool = True,
+    dry_run: bool = False,
+    home_dir: Optional[str] = None,
+    policy: PolicyConfig = DEFAULT_POLICY,
+    progress_stream: Optional[Any] = None,
+) -> Dict[str, Any]:
     """
-    Renders an executive diagnostic report to stdout.
+    Execute the strictly read-only diagnostic, cleanup intelligence, and optional
+    dry-run action preview pipeline. Never mutates files or runs cleanup commands.
     """
+    if snapshot is None:
+        _emit_progress(
+            progress_stream,
+            "[1/4] Collecting system telemetry, processes, software, startup, and storage...",
+        )
+        snapshot = build_snapshot()
+    else:
+        _emit_progress(progress_stream, "[1/4] Using provided system snapshot...")
+
+    _emit_progress(progress_stream, "[2/4] Running performance, cleanup, and security analyzers...")
+    perf_findings = analyze_performance(snapshot)
+    cleanup_findings = analyze_cleanup(snapshot)
+    sec_findings = analyze_security(snapshot)
+    all_recommendations = sort_recommendations(perf_findings + cleanup_findings + sec_findings)
+
+    probe_note = "" if include_vendor_probes else " (vendor probes skipped)"
+    _emit_progress(
+        progress_stream,
+        f"[3/4] Running read-only cleanup intelligence pipeline{probe_note}...",
+    )
+    intelligence = analyze_cleanup_intelligence(
+        snapshot,
+        home_dir=home_dir,
+        policy=policy,
+        include_vendor_probes=include_vendor_probes,
+        include_local_inspections=include_local_inspections,
+    )
+
+    stage4_msg = (
+        "[4/4] Planning and validating dry-run action previews (read-only)..."
+        if dry_run
+        else "[4/4] Planning read-only cleanup actions..."
+    )
+    _emit_progress(progress_stream, stage4_msg)
+    planned_actions = plan_actions(
+        intelligence["actionable"],
+        disk_context=intelligence.get("disk_context"),
+        policy=policy,
+    )
+
+    dry_run_entries: List[Tuple[ProposedAction, ValidationResult, ActionResult]] = []
+    dry_run_results: List[ActionResult] = []
+    if dry_run:
+        for action in planned_actions:
+            validation = validate_action(action, snapshot=snapshot, home_dir=home_dir)
+            result = _build_preview_result(action, validation, home_dir=home_dir)
+            dry_run_entries.append((action, validation, result))
+            dry_run_results.append(result)
+
+    return {
+        "snapshot": snapshot,
+        "perf_findings": perf_findings,
+        "cleanup_findings": cleanup_findings,
+        "sec_findings": sec_findings,
+        "all_recommendations": all_recommendations,
+        "intelligence": intelligence,
+        "planned_actions": planned_actions,
+        "dry_run_entries": dry_run_entries,
+        "dry_run_results": dry_run_results,
+    }
+
+
+def serialize_cleanup_intelligence(intelligence: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Serialize cleanup intelligence buckets and summaries into JSON-safe structures."""
+    intel = intelligence if isinstance(intelligence, dict) else {}
+
+    def _serialize_candidates(items: Any) -> List[Dict[str, Any]]:
+        return [
+            item.to_dict() if hasattr(item, "to_dict") else item
+            for item in (items or [])
+        ]
+
+    return {
+        "summary": dict(intel.get("summary", {})),
+        "disk_context": dict(intel.get("disk_context", {})),
+        "actionable": _serialize_candidates(intel.get("actionable", [])),
+        "review": _serialize_candidates(intel.get("review", [])),
+        "informational": _serialize_candidates(intel.get("informational", [])),
+        "blocked": _serialize_candidates(intel.get("blocked", [])),
+        "top_recommendations": _serialize_candidates(intel.get("top_recommendations", [])),
+        "previews": list(intel.get("previews", [])),
+    }
+
+
+def build_json_report(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the complete backward-compatible JSON report payload."""
+    snapshot = diagnostics.get("snapshot", {})
+    perf_findings = diagnostics.get("perf_findings", [])
+    cleanup_findings = diagnostics.get("cleanup_findings", [])
+    sec_findings = diagnostics.get("sec_findings", [])
+    all_recommendations = diagnostics.get("all_recommendations")
+    if all_recommendations is None:
+        all_recommendations = sort_recommendations(
+            list(perf_findings) + list(cleanup_findings) + list(sec_findings)
+        )
+
+    planned_actions = diagnostics.get("planned_actions", [])
+    dry_run_results = diagnostics.get("dry_run_results", [])
+
+    return {
+        "timestamp": snapshot.get("timestamp"),
+        "system_vitals": snapshot.get("system"),
+        "recommendations": {
+            "total_count": len(all_recommendations),
+            "performance": perf_findings,
+            "cleanup": cleanup_findings,
+            "security": sec_findings,
+        },
+        "cleanup_intelligence": serialize_cleanup_intelligence(diagnostics.get("intelligence")),
+        "planned_actions": [
+            a.to_dict() if hasattr(a, "to_dict") else a for a in planned_actions
+        ],
+        "dry_run_results": [
+            r.to_dict() if hasattr(r, "to_dict") else r for r in dry_run_results
+        ],
+        "snapshot": snapshot,
+    }
+
+
+def _coerce_validation(item: Any) -> Optional[ValidationResult]:
+    if isinstance(item, ValidationResult):
+        return item
+    if isinstance(item, ActionResult):
+        return ValidationResult(valid=item.success, reason=item.error)
+    return None
+
+
+def _resolve_dry_run_pairs(
+    planned_actions: Sequence[ProposedAction],
+    dry_run_entries: Optional[Any],
+    home_dir: Optional[str] = None,
+) -> List[Tuple[ProposedAction, ValidationResult]]:
+    """Normalize supported dry_run_entries shapes into (ProposedAction, ValidationResult) pairs."""
+    actions = list(planned_actions or [])
+    if dry_run_entries is None:
+        return [(action, validate_action(action, home_dir=home_dir)) for action in actions]
+
+    if isinstance(dry_run_entries, dict):
+        return [
+            (
+                action,
+                _coerce_validation(dry_run_entries.get(action.id))
+                or validate_action(action, home_dir=home_dir),
+            )
+            for action in actions
+        ]
+
+    entries = list(dry_run_entries)
+    if not entries:
+        return []
+
+    resolved: List[Tuple[ProposedAction, ValidationResult]] = []
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, tuple) and len(entry) >= 2:
+            val = _coerce_validation(entry[1])
+            if val is not None:
+                resolved.append((entry[0], val))
+        elif isinstance(entry, dict) and "action" in entry:
+            action = entry["action"]
+            val = (
+                _coerce_validation(entry.get("validation"))
+                or _coerce_validation(entry.get("result"))
+                or validate_action(action, home_dir=home_dir)
+            )
+            resolved.append((action, val))
+        elif idx < len(actions):
+            val = _coerce_validation(entry)
+            if val is not None:
+                resolved.append((actions[idx], val))
+
+    return resolved
+
+
+def render_dry_run_preview(
+    planned_actions: Sequence[ProposedAction],
+    dry_run_entries: Optional[Any] = None,
+    home_dir: Optional[str] = None,
+) -> None:
+    """
+    Render the strictly read-only dry-run action preview section using
+    format_dry_run_preview(action, validation) for each planned action.
+    """
+    print_header("DRY-RUN ACTION PREVIEW (READ-ONLY — NO FILES MODIFIED)")
+
+    pairs = _resolve_dry_run_pairs(planned_actions, dry_run_entries, home_dir=home_dir)
+    if not pairs:
+        print("  No actionable cleanup actions to preview.")
+        return
+
+    valid_count = 0
+    blocked_count = 0
+    for idx, (action, validation) in enumerate(pairs, 1):
+        if validation.valid:
+            valid_count += 1
+        else:
+            blocked_count += 1
+
+        preview_text = format_dry_run_preview(action, validation, home_dir=home_dir)
+        lines = preview_text.splitlines()
+        if lines:
+            print(f"  {idx}. {lines[0]}")
+            for line in lines[1:]:
+                print(f"     {line}")
+        print()
+
+    print(
+        f"  Summary: {valid_count} validated preview(s), {blocked_count} blocked "
+        "(0 files modified, 0 commands executed)."
+    )
+
+
+def render_report(
+    snapshot: Dict[str, Any],
+    perf_findings: Sequence[Dict[str, Any]],
+    cleanup_findings: Sequence[Dict[str, Any]],
+    sec_findings: Sequence[Dict[str, Any]],
+    intelligence: Optional[Dict[str, Any]] = None,
+    show_all: bool = False,
+    dry_run: bool = False,
+    planned_actions: Optional[Sequence[ProposedAction]] = None,
+    dry_run_entries: Optional[Any] = None,
+    policy: PolicyConfig = DEFAULT_POLICY,
+    home_dir: Optional[str] = None,
+) -> None:
+    """
+    Render the executive and Section 28 tiered terminal diagnostic report to stdout.
+    Strictly read-only.
+    """
+    del cleanup_findings  # Preserved in signature for backward compatibility; Section 6 uses intelligence.
+
     system = snapshot.get("system", {})
     cpu_pct = system.get("cpu_percent", 0.0)
     mem = system.get("memory", {})
@@ -56,20 +522,43 @@ def render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_
     files_summary = snapshot.get("files", {}).get("summary", {})
     startup_entries = snapshot.get("startup_entries", [])
 
-    total_reclaimable_mb = sum(c.get("reclaimable_mb", 0.0) for c in cleanup_findings)
-    total_reclaimable_gb = total_reclaimable_mb / 1024
+    intel = intelligence if isinstance(intelligence, dict) else {}
+    actionable = list(intel.get("actionable", []))
+    review = list(intel.get("review", []))
+    informational = list(intel.get("informational", []))
+    blocked = list(intel.get("blocked", []))
+    summary = intel.get("summary") or {}
+
+    actionable_count = summary.get("actionable_count", len(actionable))
+    review_count = summary.get("review_count", len(review))
+    informational_count = summary.get("informational_count", len(informational))
+    blocked_count = summary.get("blocked_count", len(blocked))
+    actionable_reclaim_bytes = summary.get(
+        "actionable_reclaim_bytes",
+        sum(_get_int_field(c, "estimated_reclaim_bytes") for c in actionable),
+    )
+    review_reclaim_bytes = summary.get(
+        "review_reclaim_bytes",
+        sum(_get_int_field(c, "estimated_reclaim_bytes") for c in review),
+    )
 
     # 1. System Health & Vitals
     print_header("1. SYSTEM HEALTH & VITALS")
+    mem_used_bytes = _extract_bytes(mem, "used_bytes", "used_gb")
+    mem_total_bytes = _extract_bytes(mem, "total_bytes", "total_gb")
+    mem_comp_bytes = _extract_bytes(mem, "compressed_bytes", "compressed_gb")
+    disk_used_bytes = _extract_bytes(disk, "used_bytes", "used_gb")
+    disk_free_bytes = _extract_bytes(disk, "free_bytes", "free_gb")
+
     print(f"  • CPU Utilization:   {cpu_pct:.1f}%")
     print(
         f"  • Memory Usage:      {mem.get('used_percent', 0.0):.1f}% "
-        f"({mem.get('used_gb', 0.0):.2f} GB used / {mem.get('total_gb', 0.0):.2f} GB total, "
-        f"{mem.get('compressed_gb', 0.0):.2f} GB compressed)"
+        f"({format_bytes(mem_used_bytes)} used / {format_bytes(mem_total_bytes)} total, "
+        f"{format_bytes(mem_comp_bytes)} compressed)"
     )
     print(
         f"  • Primary Storage:   {disk.get('used_percent', 0.0):.1f}% full "
-        f"({disk.get('used_gb', 0.0):.1f} GB used / {disk.get('free_gb', 0.0):.1f} GB free)"
+        f"({format_bytes(disk_used_bytes)} used / {format_bytes(disk_free_bytes)} free)"
     )
     print(f"  • System Uptime:     {uptime_info.get('formatted', 'Unknown')}")
 
@@ -79,51 +568,77 @@ def render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_
     running_sorted = sorted(
         running_apps,
         key=lambda x: (x.get("cpu_percent", 0.0), x.get("mem_percent", 0.0)),
-        reverse=True
+        reverse=True,
     )
 
     print(f"{'APPLICATION':<28} {'CPU%':<8} {'MEM%':<8} {'PROCS':<8} {'STORAGE FOOTPRINT':<18} {'STATUS'}")
     print("-" * 80)
-    for a in running_sorted[:6]:
-        name = a.get("name", "Unknown")[:26]
+    app_limit = len(running_sorted) if show_all else 6
+    for a in running_sorted[:app_limit]:
+        name = str(a.get("name", "Unknown"))[:26]
         cpu = f"{a.get('cpu_percent', 0.0):.1f}%"
         mem_str = f"{a.get('mem_percent', 0.0):.1f}%"
         procs = str(a.get("process_count", 1))
-        tot_sz = f"{a.get('total_size_mb', 0.0):.1f} MB"
+        total_mb = a.get("total_size_mb", 0.0)
+        footprint_bytes = _mb_to_bytes(total_mb)
+        if footprint_bytes == 0:
+            footprint_bytes = int(
+                round((a.get("app_size_bytes") or 0) + (a.get("data_size_bytes") or 0))
+            )
+        tot_sz = format_bytes(footprint_bytes)
         status = "Installed App" if a.get("installed") else "System/CLI"
         print(f"{name:<28} {cpu:<8} {mem_str:<8} {procs:<8} {tot_sz:<18} {status}")
+    if len(running_sorted) > app_limit:
+        print(f"  ... and {len(running_sorted) - app_limit} more (use --all to view all)")
 
     # 3. Startup & Persistence Daemons
     print_header("3. STARTUP & PERSISTENCE SERVICES")
     active_daemons = [s for s in startup_entries if s.get("is_running")]
     auto_start_total = len([s for s in startup_entries if s.get("run_at_load") or s.get("keep_alive")])
 
-    print(f"  • Total Configured Services: {len(startup_entries)}")
-    print(f"  • Auto-Start on Boot/Login:  {auto_start_total}")
+    print(f"  • Total Configured Services:  {len(startup_entries)}")
+    print(f"  • Auto-Start on Boot/Login:   {auto_start_total}")
     print(f"  • Currently Executing in RAM: {len(active_daemons)}")
 
     if active_daemons:
         print(f"\n  {'ACTIVE DAEMON':<35} {'TYPE':<15} {'PID':<8} {'DEVELOPER'}")
         print("  " + "-" * 75)
         for d in active_daemons:
-            label = d.get("label", "")[:33]
-            stype = d.get("type", "")
+            label = str(d.get("label", ""))[:33]
+            stype = str(d.get("type", ""))
             pid = str(d.get("pid", "-"))
-            dev = d.get("developer", "Unknown")[:22]
+            dev = str(d.get("developer", "Unknown"))[:22]
             print(f"  {label:<35} {stype:<15} {pid:<8} {dev}")
 
-    # 4. Storage Hygiene Overview
-    print_header("4. STORAGE HYGIENE & RECLAIMABLE SPACE")
-    print(f"  • Total Potential Space to Reclaim:  {total_reclaimable_gb:.2f} GB ({total_reclaimable_mb:.1f} MB)")
-    print(f"  • Rebuildable Developer Caches:      {files_summary.get('dev_caches_mb', 0.0):.1f} MB (pip, npm, Homebrew)")
-    print(f"  • Leftover Installers in Downloads:  {len(snapshot.get('files', {}).get('downloads', {}).get('installers', []))} files")
-    print(f"  • Tracked Large Files (>=100MB):     {files_summary.get('large_files_count', 0)} files ({files_summary.get('large_files_total_mb', 0.0)/1024:.2f} GB)")
+    # 4. Storage Hygiene Summary (strictly separated buckets)
+    print_header("4. STORAGE HYGIENE SUMMARY")
+    print(
+        f"  • High-Confidence Actionable Space: "
+        f"{format_bytes(actionable_reclaim_bytes)} ({actionable_count} items)"
+    )
+    print(
+        f"  • Manual Review Space:              "
+        f"{format_bytes(review_reclaim_bytes)} ({review_count} items)"
+    )
+    print(f"  • Blocked Candidates:               {blocked_count} items")
+    if informational_count:
+        print(f"  • Informational Items:              {informational_count} items")
+
+    dev_caches_bytes = _mb_to_bytes(files_summary.get("dev_caches_mb", 0.0))
+    large_files_bytes = _mb_to_bytes(files_summary.get("large_files_total_mb", 0.0))
+    installers_count = len(snapshot.get("files", {}).get("downloads", {}).get("installers", []))
+    print(f"  • Rebuildable Developer Caches:     {format_bytes(dev_caches_bytes)}")
+    print(f"  • Leftover Installers in Downloads: {installers_count} files")
+    print(
+        f"  • Tracked Large Files (>=100 MB):   "
+        f"{files_summary.get('large_files_count', 0)} files ({format_bytes(large_files_bytes)})"
+    )
 
     # 5. Performance Findings
     print_header("5. PERFORMANCE FINDINGS & BOTTLENECK DIAGNOSIS")
     if perf_findings:
         for i, f in enumerate(perf_findings, 1):
-            sev = f.get("severity", "info").upper()
+            sev = str(f.get("severity", "info")).upper()
             title = f.get("title", "")
             reason = f.get("reason", "")
             print(f"  {i}. [{sev}] {title}")
@@ -132,34 +647,140 @@ def render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_
     else:
         print("  No critical performance bottlenecks identified.")
 
-    # 6. Cleanup Candidates
-    print_header("6. RECOMMENDED CLEANUP CANDIDATES")
-    if cleanup_findings:
-        limit = len(cleanup_findings) if show_all else 8
-        for i, c in enumerate(cleanup_findings[:limit], 1):
-            sev = c.get("severity", "low").upper()
-            title = c.get("title", "")
-            reason = c.get("reason", "")
-            reclaim = c.get("reclaimable_mb", 0.0)
-            target = c.get("target", "")
+    # 6. Cleanup Intelligence Report (Section 28 Format)
+    print_header("6. CLEANUP INTELLIGENCE REPORT")
 
-            print(f"  {i}. [{sev}] {title} — Reclaim: {reclaim:.1f} MB")
-            print(f"     Reason: {reason}")
-            if target:
-                print(f"     Path:   {target}")
+    # 6a. TOP CLEANUP OPPORTUNITIES
+    _print_sub_header(f"TOP CLEANUP OPPORTUNITIES ({len(actionable)})")
+    if actionable:
+        act_limit = len(actionable) if show_all else policy.top_recommendations_limit
+        for i, cand in enumerate(actionable[:act_limit], 1):
+            label = _format_candidate_label(cand)
+            reclaim_bytes = _get_int_field(cand, "estimated_reclaim_bytes")
+            conf_str = _format_confidence(_get_field(cand, "confidence"))
+            risk_str = _format_risk(_get_field(cand, "risk"))
+            action_str = _format_action_method(cand)
+            target = _get_field(cand, "target", "")
+            evidence = list(_get_field(cand, "evidence", []) or [])
+            ev_items = evidence if show_all else evidence[:_EVIDENCE_DEFAULT_LIMIT]
+
+            print(f"  {i}. {label}")
+            print(f"     Reclaimable:     {format_bytes(reclaim_bytes)}")
+            print(f"     Confidence:      {conf_str}  |  Risk: {risk_str}")
+            print(f"     Action / Method: {action_str}")
+            print(f"     Target:          {target}")
+            if ev_items:
+                print("     Evidence:")
+                for note in ev_items:
+                    print(f"       - {note}")
             print()
 
-        if len(cleanup_findings) > limit:
-            remaining = len(cleanup_findings) - limit
-            print(f"  ... and {remaining} more cleanup candidates (use --all to view all).")
+        if len(actionable) > act_limit:
+            print(f"  ... and {len(actionable) - act_limit} more (use --all to view all)")
+        if not dry_run:
+            print("  Tip: run with --dry-run to preview validated actions (read-only).")
     else:
-        print("  No cleanup candidates found.")
+        print("  No high-confidence actionable cleanup opportunities found.")
+
+    # 6b. REVIEW
+    _print_sub_header(f"REVIEW ({len(review)})")
+    if review:
+        rev_limit = len(review) if show_all else _REVIEW_DEFAULT_LIMIT
+        for i, cand in enumerate(review[:rev_limit], 1):
+            label = _format_candidate_label(cand)
+            size_bytes = _get_int_field(cand, "size_bytes")
+            reclaim_bytes = _get_int_field(cand, "estimated_reclaim_bytes")
+            risk_str = _format_risk(_get_field(cand, "risk"))
+            action_str = _format_action_method(cand)
+            target = _get_field(cand, "target", "")
+            evidence = list(_get_field(cand, "evidence", []) or [])
+            ev_items = evidence if show_all else evidence[:1]
+
+            if size_bytes > 0 and reclaim_bytes > 0 and size_bytes != reclaim_bytes:
+                size_line = (
+                    f"Size: {format_bytes(size_bytes)} | "
+                    f"Reclaimable: {format_bytes(reclaim_bytes)}"
+                )
+            else:
+                size_line = f"Size / Reclaimable: {format_bytes(reclaim_bytes or size_bytes)}"
+
+            print(f"  {i}. {label}")
+            print(f"     {size_line}  |  Risk: {risk_str}")
+            print(f"     Action: {action_str}")
+            print(f"     Target: {target}")
+            if ev_items:
+                if len(ev_items) == 1:
+                    print(f"     Evidence: {ev_items[0]}")
+                else:
+                    print("     Evidence:")
+                    for note in ev_items:
+                        print(f"       - {note}")
+            print()
+
+        if len(review) > rev_limit:
+            print(f"  ... and {len(review) - rev_limit} more (use --all to view all)")
+    else:
+        print("  No manual review candidates.")
+
+    # 6c. INFORMATIONAL
+    _print_sub_header(f"INFORMATIONAL ({len(informational)})")
+    if informational:
+        info_limit = len(informational) if show_all else _INFORMATIONAL_DEFAULT_LIMIT
+        for i, cand in enumerate(informational[:info_limit], 1):
+            label = _format_candidate_label(cand)
+            size_bytes = _get_int_field(cand, "size_bytes")
+            target = _get_field(cand, "target", "")
+            evidence = list(_get_field(cand, "evidence", []) or [])
+            reason = evidence[0] if evidence else "Informational only; below cleanup threshold."
+
+            print(f"  {i}. {label} — Size: {format_bytes(size_bytes)}")
+            print("     Action: No cleanup action recommended")
+            print(f"     Target: {target}")
+            print(f"     Reason: {reason}")
+            print()
+
+        if len(informational) > info_limit:
+            print(f"  ... and {len(informational) - info_limit} more (use --all to view all)")
+    else:
+        print("  No informational items.")
+
+    # 6d. BLOCKED
+    _print_sub_header(f"BLOCKED ({len(blocked)})")
+    if blocked:
+        blk_limit = len(blocked) if show_all else _BLOCKED_DEFAULT_LIMIT
+        for i, cand in enumerate(blocked[:blk_limit], 1):
+            label = _format_candidate_label(cand)
+            size_bytes = _get_int_field(cand, "size_bytes")
+            target = _get_field(cand, "target", "")
+            blockers = list(_get_field(cand, "blockers", []) or [])
+            if not blockers:
+                blockers = ["Protected or ineligible under safety policy."]
+
+            print(f"  {i}. {label} — Size: {format_bytes(size_bytes)}")
+            print(f"     Target: {target}")
+            print("     Blocker(s):")
+            for blocker in blockers:
+                print(f"       - {blocker}")
+            print()
+
+        if len(blocked) > blk_limit:
+            print(f"  ... and {len(blocked) - blk_limit} more (use --all to view all)")
+    else:
+        print("  No blocked candidates.")
+
+    # Optional Dry-Run Action Preview Section (strictly read-only)
+    if dry_run:
+        render_dry_run_preview(
+            planned_actions or [],
+            dry_run_entries=dry_run_entries,
+            home_dir=home_dir,
+        )
 
     # 7. Security & Configuration Audit
     print_header("7. SECURITY & CONFIGURATION AUDIT")
     if sec_findings:
         for i, s in enumerate(sec_findings, 1):
-            sev = s.get("severity", "info").upper()
+            sev = str(s.get("severity", "info")).upper()
             title = s.get("title", "")
             reason = s.get("reason", "")
             print(f"  {i}. [{sev}] {title}")
@@ -169,74 +790,52 @@ def render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_
         print("  All persistence and application signatures appear standard.")
 
     print("\n" + "=" * 80)
-    print(" END OF DIAGNOSTIC REPORT (All actions are read-only / non-destructive)")
+    print(" END OF DIAGNOSTIC REPORT (Strictly read-only — no files modified)")
     print("=" * 80 + "\n")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="System Cleanup & Diagnostics Engine (macOS Prototype)"
-    )
-    parser.add_argument(
-        "--json", "-j",
-        action="store_true",
-        help="Print complete report and findings in structured JSON format"
-    )
-    parser.add_argument(
-        "--output", "-o",
-        type=str,
-        default=None,
-        help="Save complete snapshot and recommendations to a JSON file"
-    )
-    parser.add_argument(
-        "--all", "-a",
-        action="store_true",
-        help="Show all cleanup findings in the terminal output without truncation"
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # Emit stage progress to stderr so stdout remains clean for terminal or --json output.
+    progress_stream = sys.stderr
+    _emit_progress(progress_stream, "Running comprehensive read-only system diagnostics scan...")
+
+    diagnostics = run_diagnostics(
+        include_vendor_probes=not args.no_vendor_probes,
+        dry_run=args.dry_run,
+        progress_stream=progress_stream,
     )
 
-    args = parser.parse_args()
-
-    if not args.json:
-        print("Running comprehensive system diagnostics scan...")
-        print("Collecting system telemetry, processes, software, startup, and storage...")
-
-    # 1. Build unified snapshot (Collect once)
-    snapshot = build_snapshot()
-
-    # 2. Run analysis layer (Analyze many times)
-    perf_findings = analyze_performance(snapshot)
-    cleanup_findings = analyze_cleanup(snapshot)
-    sec_findings = analyze_security(snapshot)
-
-    all_recommendations = sort_recommendations(perf_findings + cleanup_findings + sec_findings)
-
-    # 3. Handle JSON output
     if args.json or args.output:
-        report_data = {
-            "timestamp": snapshot.get("timestamp"),
-            "system_vitals": snapshot.get("system"),
-            "recommendations": {
-                "total_count": len(all_recommendations),
-                "performance": perf_findings,
-                "cleanup": cleanup_findings,
-                "security": sec_findings
-            },
-            "snapshot": snapshot
-        }
+        report_data = build_json_report(diagnostics)
 
         if args.output:
             with open(args.output, "w", encoding="utf-8") as fp:
                 json.dump(report_data, fp, indent=2, default=str)
-            if not args.json:
-                print(f"\nComplete diagnostic report saved to: {args.output}")
+            _emit_progress(
+                progress_stream,
+                f"Complete diagnostic report saved to: {args.output}",
+            )
 
         if args.json:
             print(json.dumps(report_data, indent=2, default=str))
-            return
+            return 0
 
-    # 4. Render human-readable terminal report
-    render_report(snapshot, perf_findings, cleanup_findings, sec_findings, show_all=args.all)
+    render_report(
+        diagnostics["snapshot"],
+        diagnostics["perf_findings"],
+        diagnostics["cleanup_findings"],
+        diagnostics["sec_findings"],
+        intelligence=diagnostics["intelligence"],
+        show_all=args.all,
+        dry_run=args.dry_run,
+        planned_actions=diagnostics["planned_actions"],
+        dry_run_entries=diagnostics["dry_run_entries"],
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

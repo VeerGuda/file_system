@@ -10,12 +10,20 @@ import pytest
 import Actions
 from Actions import (
     ALLOWED_ACTION_TYPES,
+    EXECUTABLE_ACTION_TYPES,
     VALID_RISK_LEVELS,
     ActionResult,
     ProposedAction,
     ValidationResult,
+    format_dry_run_preview,
+    plan_action_from_candidate,
+    plan_actions,
+    preview_action,
+    validate_action,
 )
 from Actions import models as action_models
+from Actions import planner as action_planner
+from Actions import validator as action_validator
 
 
 def _make_action(**overrides) -> ProposedAction:
@@ -37,17 +45,32 @@ def _make_action(**overrides) -> ProposedAction:
 def test_package_exports():
     expected_all = {
         "ALLOWED_ACTION_TYPES",
+        "EXECUTABLE_ACTION_TYPES",
         "VALID_RISK_LEVELS",
         "ProposedAction",
         "ValidationResult",
         "ActionResult",
+        "validate_action",
+        "plan_action_from_candidate",
+        "plan_actions",
+        "format_dry_run_preview",
+        "preview_action",
     }
     assert set(Actions.__all__) == expected_all
     assert Actions.ALLOWED_ACTION_TYPES is action_models.ALLOWED_ACTION_TYPES
+    assert Actions.EXECUTABLE_ACTION_TYPES is action_validator.EXECUTABLE_ACTION_TYPES
     assert Actions.VALID_RISK_LEVELS is action_models.VALID_RISK_LEVELS
     assert Actions.ProposedAction is action_models.ProposedAction
     assert Actions.ValidationResult is action_models.ValidationResult
     assert Actions.ActionResult is action_models.ActionResult
+    assert Actions.validate_action is action_validator.validate_action
+    assert Actions.plan_action_from_candidate is action_planner.plan_action_from_candidate
+    assert Actions.plan_actions is action_planner.plan_actions
+    assert Actions.format_dry_run_preview is action_planner.format_dry_run_preview
+    assert Actions.preview_action is action_planner.preview_action
+    assert expected_all.issubset(set(dir(Actions)))
+    with pytest.raises(AttributeError):
+        _ = getattr(Actions, "nonexistent_symbol")
 
 
 EXPECTED_ALLOWED_ACTION_TYPES = frozenset({

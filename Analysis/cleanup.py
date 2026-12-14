@@ -3,10 +3,72 @@ Analysis/cleanup.py
 
 Analyzes snapshot data to detect safe cleanup opportunities: leftover installers,
 rebuildable developer caches, abandoned software, and large stale files.
-Consumes ONLY structured snapshot data.
+Also provides the read-only cleanup intelligence pipeline combining snapshot
+classification, local macOS inspections, vendor-native read-only probes,
+recipe enrichment, scoring, and preview summaries.
 """
 
+import datetime
+import math
+import os
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from Analysis.classify import classify_snapshot
+from Analysis.policy import (
+    DEFAULT_POLICY,
+    PolicyConfig,
+    _expand_user_path,
+    _has_raw_parent_traversal,
+    _normalize_path,
+    _resolve_home_roots,
+)
+from Analysis.scoring import score_and_rank_candidates
+from cleaners.base import CommandOutput, run_readonly_probe
+from cleaners.docker import inspect_docker
+from cleaners.generic_macos import (
+    build_preview_summary,
+    enrich_candidates_with_recipes,
+    inspect_device_backups,
+    inspect_orphaned_app_support,
+)
+from cleaners.homebrew import inspect_homebrew
+from cleaners.npm import inspect_npm
+from models.cleanup_candidate import CleanupCandidate
 from models.recommendation import create_recommendation, sort_recommendations
+
+ProbeRunner = Callable[[str, Sequence[str]], CommandOutput]
+
+
+def _positive_number(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval) and fval > 0:
+            return fval
+    return None
+
+
+def _extract_app_bytes(
+    app: Dict[str, Any],
+    total_mb: Any,
+    associated_paths: Sequence[Dict[str, Any]],
+) -> int:
+    raw_size_bytes = _positive_number(app.get("size_bytes"))
+    if raw_size_bytes is not None:
+        return int(round(raw_size_bytes))
+
+    raw_app_size_bytes = _positive_number(app.get("app_size_bytes"))
+    if raw_app_size_bytes is not None:
+        return int(round(raw_app_size_bytes))
+
+    raw_app_size_mb = _positive_number(app.get("app_size_mb"))
+    if raw_app_size_mb is not None:
+        return int(round(raw_app_size_mb * (1024 ** 2)))
+
+    valid_total_mb = _positive_number(total_mb)
+    if valid_total_mb is not None and not associated_paths:
+        return int(round(valid_total_mb * (1024 ** 2)))
+
+    return 0
 
 
 def analyze_installers_and_downloads(snapshot):
@@ -108,8 +170,9 @@ def analyze_unused_applications(snapshot):
 
         name = app.get("name")
         total_mb = app.get("total_size_mb", 0.0)
-        app_bytes = app.get("size_bytes", 0)
-        data_bytes = sum(p.get("size_mb", 0) for p in app.get("associated_paths", [])) * (1024 ** 2)
+        associated_paths = app.get("associated_paths") or []
+        app_bytes = _extract_app_bytes(app, total_mb, associated_paths)
+        data_bytes = sum(p.get("size_mb", 0) for p in associated_paths) * (1024 ** 2)
         total_bytes = app_bytes + int(data_bytes)
         last_used = app.get("last_used", "Unknown")
         path = app.get("path")
@@ -135,7 +198,6 @@ def analyze_unused_applications(snapshot):
         elif last_used not in ("Unknown", "None", "Running"):
             # Check if inactive > 180 days
             try:
-                import datetime
                 dt = datetime.datetime.strptime(last_used, "%Y-%m-%d")
                 days_ago = (datetime.datetime.now() - dt).days
                 if days_ago >= 180 and total_mb >= 500.0:
@@ -257,3 +319,216 @@ def analyze_cleanup(snapshot):
     findings.extend(analyze_application_cache_bloat(snapshot))
     findings.extend(analyze_large_stale_files(snapshot))
     return sort_recommendations(findings)
+
+
+def _canonical_target_key(target: str, home_dir: Optional[str] = None) -> str:
+    """
+    Canonicalize a candidate target into a deterministic deduplication key.
+    Preserves URI-style vendor targets (e.g. docker://build_cache) and avoids
+    collapsing symlinks onto their destinations.
+    """
+    cleaned = target.strip()
+    if "://" in cleaned:
+        return cleaned.lower().rstrip("/")
+
+    if _has_raw_parent_traversal(cleaned):
+        return cleaned.lower()
+
+    home_logical, home_resolved = _resolve_home_roots(home_dir)
+    norm = _normalize_path(_expand_user_path(cleaned, home_logical))
+
+    if home_logical != "/" and home_logical.lower() != home_resolved.lower():
+        hl_stripped = home_logical.rstrip("/")
+        hl_lower = hl_stripped.lower()
+        norm_lower = norm.lower()
+        if norm_lower == hl_lower:
+            norm = home_resolved
+        elif norm_lower.startswith(hl_lower + "/"):
+            tail = norm[len(hl_stripped):]
+            norm = home_resolved.rstrip("/") + tail
+
+    try:
+        if os.path.islink(norm):
+            parent = os.path.dirname(norm)
+            base = os.path.basename(norm)
+            resolved = _normalize_path(os.path.join(os.path.realpath(parent), base))
+        else:
+            resolved = _normalize_path(os.path.realpath(norm))
+    except OSError:
+        resolved = norm
+
+    return resolved.lower()
+
+
+def _candidate_precedence(candidate: CleanupCandidate, origin: str) -> int:
+    """Return deduplication priority for a candidate on an identical canonical target."""
+    if (
+        origin == "vendor"
+        or candidate.category == "vendor_managed_cache"
+        or candidate.target_type == "vendor_resource"
+    ):
+        return 40
+    if candidate.category == "device_backup":
+        return 35 if origin == "local_inspection" else 30
+    if origin == "local_inspection":
+        return 25
+    if candidate.category == "developer_cache":
+        return 22
+    return 20
+
+
+def _overlaps_device_backup(app_support_key: str, device_backup_keys: Sequence[str]) -> bool:
+    """
+    Return True if an app_support canonical path equals, descends from, or is a
+    MobileSync ancestor of any device_backup candidate.
+    """
+    for db_key in device_backup_keys:
+        if app_support_key == db_key:
+            return True
+        if app_support_key.startswith(db_key + "/"):
+            return True
+        if db_key.startswith(app_support_key + "/") and (
+            app_support_key.endswith("/mobilesync")
+            or app_support_key.endswith("/mobilesync/backup")
+            or "/mobilesync/" in app_support_key
+        ):
+            return True
+    return False
+
+
+def _merge_and_deduplicate_candidates(
+    tagged_candidates: Sequence[Tuple[str, CleanupCandidate]],
+    home_dir: Optional[str] = None,
+) -> List[CleanupCandidate]:
+    """
+    Deduplicate candidates by canonical target path with explicit precedence:
+    vendor-native candidates supersede generic caches/developer caches, and
+    device_backup candidates supersede overlapping app_support entries.
+    """
+    selected: Dict[str, Tuple[int, CleanupCandidate]] = {}
+    order: List[str] = []
+
+    for origin, candidate in tagged_candidates:
+        key = _canonical_target_key(candidate.target, home_dir=home_dir)
+        prio = _candidate_precedence(candidate, origin)
+        if key not in selected:
+            selected[key] = (prio, candidate)
+            order.append(key)
+        elif prio > selected[key][0]:
+            selected[key] = (prio, candidate)
+
+    device_backup_keys = [
+        key
+        for key in order
+        if selected[key][1].category == "device_backup" and "://" not in key
+    ]
+
+    merged: List[CleanupCandidate] = []
+    for key in order:
+        candidate = selected[key][1]
+        if (
+            device_backup_keys
+            and candidate.category == "app_support"
+            and "://" not in key
+            and _overlaps_device_backup(key, device_backup_keys)
+        ):
+            continue
+        merged.append(candidate)
+
+    return merged
+
+
+def analyze_cleanup_intelligence(
+    snapshot: Optional[Dict[str, Any]],
+    home_dir: Optional[str] = None,
+    policy: PolicyConfig = DEFAULT_POLICY,
+    include_vendor_probes: bool = True,
+    include_local_inspections: bool = True,
+    probe_runner: Optional[ProbeRunner] = None,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Execute the full strictly read-only cleanup intelligence pipeline:
+    snapshot classification, optional local macOS inspections, optional
+    vendor-native read-only probes, deduplication, recipe enrichment,
+    scoring/ranking, read-only preview summaries, and separated reclaim totals.
+    """
+    safe_snapshot = snapshot if isinstance(snapshot, dict) else {}
+    tagged_candidates: List[Tuple[str, CleanupCandidate]] = []
+
+    if include_vendor_probes:
+        runner = probe_runner or run_readonly_probe
+        for vendor_cands in (
+            inspect_homebrew(home_dir=home_dir, probe_runner=runner),
+            inspect_npm(home_dir=home_dir, probe_runner=runner),
+            inspect_docker(probe_runner=runner),
+        ):
+            tagged_candidates.extend(("vendor", cand) for cand in vendor_cands)
+
+    if include_local_inspections:
+        tagged_candidates.extend(
+            ("local_inspection", cand)
+            for cand in inspect_device_backups(home_dir=home_dir, now=now)
+        )
+
+    tagged_candidates.extend(
+        ("snapshot", cand)
+        for cand in classify_snapshot(
+            safe_snapshot,
+            home_dir=home_dir,
+            policy=policy,
+            now=now,
+        )
+    )
+
+    if include_local_inspections:
+        tagged_candidates.extend(
+            ("local_inspection", cand)
+            for cand in inspect_orphaned_app_support(
+                safe_snapshot,
+                home_dir=home_dir,
+                policy=policy,
+                now=now,
+            )
+        )
+
+    merged_candidates = _merge_and_deduplicate_candidates(
+        tagged_candidates,
+        home_dir=home_dir,
+    )
+    enriched_candidates = enrich_candidates_with_recipes(merged_candidates)
+    ranked = score_and_rank_candidates(
+        enriched_candidates,
+        snapshot=safe_snapshot,
+        policy=policy,
+    )
+
+    actionable: List[CleanupCandidate] = ranked["actionable"]
+    review: List[CleanupCandidate] = ranked["review"]
+    informational: List[CleanupCandidate] = ranked["informational"]
+    blocked: List[CleanupCandidate] = ranked["blocked"]
+    all_scored: List[CleanupCandidate] = ranked["all_scored"]
+
+    previews = [build_preview_summary(cand) for cand in actionable + review]
+
+    summary = {
+        "actionable_count": len(actionable),
+        "review_count": len(review),
+        "informational_count": len(informational),
+        "blocked_count": len(blocked),
+        "actionable_reclaim_bytes": sum(c.estimated_reclaim_bytes for c in actionable),
+        "review_reclaim_bytes": sum(c.estimated_reclaim_bytes for c in review),
+        "total_candidates": len(all_scored),
+    }
+
+    return {
+        "actionable": actionable,
+        "review": review,
+        "informational": informational,
+        "blocked": blocked,
+        "top_recommendations": ranked["top_recommendations"],
+        "all_scored": all_scored,
+        "previews": previews,
+        "disk_context": ranked["disk_context"],
+        "summary": summary,
+    }
