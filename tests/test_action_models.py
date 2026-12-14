@@ -12,6 +12,7 @@ from Actions import (
     ALLOWED_ACTION_TYPES,
     ALLOWED_NATIVE_CLEANUP_COMMANDS,
     EXECUTABLE_ACTION_TYPES,
+    REVERSIBLE_UNDO_ACTION_TYPES,
     VALID_RISK_LEVELS,
     ActionResult,
     ProposedAction,
@@ -27,12 +28,16 @@ from Actions import (
     plan_action_from_candidate,
     plan_actions,
     preview_action,
+    undo_action,
+    undo_last_action,
     validate_action,
+    validate_undo,
 )
 from Actions import executor as action_executor
 from Actions import history as action_history
 from Actions import models as action_models
 from Actions import planner as action_planner
+from Actions import undo as action_undo
 from Actions import validator as action_validator
 
 
@@ -73,11 +78,16 @@ def test_package_exports():
         "get_record_by_id",
         "get_last_reversible_record",
         "mark_record_undone",
+        "REVERSIBLE_UNDO_ACTION_TYPES",
+        "validate_undo",
+        "undo_action",
+        "undo_last_action",
     }
     assert set(Actions.__all__) == expected_all
     assert Actions.ALLOWED_ACTION_TYPES is action_models.ALLOWED_ACTION_TYPES
     assert Actions.ALLOWED_NATIVE_CLEANUP_COMMANDS is action_executor.ALLOWED_NATIVE_CLEANUP_COMMANDS
     assert Actions.EXECUTABLE_ACTION_TYPES is action_validator.EXECUTABLE_ACTION_TYPES
+    assert Actions.REVERSIBLE_UNDO_ACTION_TYPES is action_undo.REVERSIBLE_UNDO_ACTION_TYPES
     assert Actions.VALID_RISK_LEVELS is action_models.VALID_RISK_LEVELS
     assert Actions.ProposedAction is action_models.ProposedAction
     assert Actions.ValidationResult is action_models.ValidationResult
@@ -94,6 +104,9 @@ def test_package_exports():
     assert Actions.get_record_by_id is action_history.get_record_by_id
     assert Actions.get_last_reversible_record is action_history.get_last_reversible_record
     assert Actions.mark_record_undone is action_history.mark_record_undone
+    assert Actions.validate_undo is action_undo.validate_undo
+    assert Actions.undo_action is action_undo.undo_action
+    assert Actions.undo_last_action is action_undo.undo_last_action
     assert expected_all.issubset(set(dir(Actions)))
     with pytest.raises(AttributeError):
         _ = getattr(Actions, "nonexistent_symbol")

@@ -335,8 +335,8 @@ class TestFormatDryRunPreview:
         )
         text = format_dry_run_preview(action, ValidationResult(valid=True), home_dir=str(tmp_path))
         assert "WOULD QUARANTINE" in text
-        assert "~/.file_cleanup_quarantine/suspect.bin" in text
-        assert f"Destination: {tmp_path / '.file_cleanup_quarantine' / 'suspect.bin'}" in text
+        assert "~/.file_cleanup/quarantine/suspect.bin" in text
+        assert f"Destination: {tmp_path / '.file_cleanup' / 'quarantine' / 'suspect.bin'}" in text
 
     def test_blocked_preview_when_validation_fails(self):
         action = _make_action(target="/System/Library/CoreServices")

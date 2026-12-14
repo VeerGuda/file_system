@@ -2,13 +2,14 @@
 """
 main.py
 
-Central Orchestrator and Strictly Read-Only Diagnostic CLI for the
+Central Orchestrator and Diagnostic / Safe Cleanup CLI for the
 File Cleanup / System Inspector (macOS Prototype).
 
-Coordinates system collectors, executes the analysis and cleanup intelligence
-pipelines, plans and validates dry-run previews, and renders structured
-executive terminal or JSON reports without mutating the filesystem or
-executing cleanup commands.
+Default operation (--scan, --dry-run, --actions, --history) is strictly
+read-only: zero filesystem mutations, zero cleanup commands executed, and
+zero history writes. Explicit single-action execution (--execute ACTION_ID)
+and restore (--undo / --undo-last) are strictly opt-in, validated immediately
+before execution, and logged to action history.
 """
 
 import argparse
@@ -16,15 +17,18 @@ import json
 import math
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 # Add workspace directory to sys.path
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
+from Actions.executor import execute_action
+from Actions.history import get_history_path, get_record_by_id, load_history
 from Actions.models import ActionResult, ProposedAction, ValidationResult
 from Actions.planner import _build_preview_result, format_dry_run_preview, plan_actions
+from Actions.undo import undo_action, undo_last_action
 from Actions.validator import validate_action
 from Analysis.cleanup import analyze_cleanup, analyze_cleanup_intelligence
 from Analysis.performance import analyze_performance
@@ -57,6 +61,7 @@ _REVIEW_DEFAULT_LIMIT = 6
 _INFORMATIONAL_DEFAULT_LIMIT = 5
 _BLOCKED_DEFAULT_LIMIT = 5
 _EVIDENCE_DEFAULT_LIMIT = 3
+_HISTORY_DEFAULT_LIMIT = 20
 
 _INTERNAL_EVIDENCE_PREFIXES: Tuple[str, ...] = (
     "Score summary:",
@@ -303,9 +308,12 @@ def _emit_progress(stream: Optional[Any], message: str) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser for the strictly read-only diagnostic tool."""
+    """Build the CLI argument parser (read-only by default; opt-in execution & undo)."""
     parser = argparse.ArgumentParser(
-        description="System Cleanup & Diagnostics Engine (macOS Prototype — strictly read-only)"
+        description=(
+            "System Cleanup & Diagnostics Engine "
+            "(macOS Prototype — read-only by default; opt-in reversible execution & undo)"
+        )
     )
     parser.add_argument(
         "--scan",
@@ -316,23 +324,67 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help=(
-            "Preview validated read-only cleanup actions for actionable candidates "
+            "Preview validated read-only cleanup actions (or preview --execute / --undo) "
             "without modifying any files"
         ),
+    )
+    parser.add_argument(
+        "--actions",
+        action="store_true",
+        help="Show planned safe actions with their exact Action ID (read-only preview list)",
+    )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="Display recorded action execution history (read-only; skips full system scan)",
+    )
+    parser.add_argument(
+        "--undo-last",
+        action="store_true",
+        help=(
+            "Undo the most recent reversible executed action "
+            "(supports --dry-run and --json; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
+        "--undo",
+        metavar="ACTION_ID",
+        type=str,
+        default=None,
+        help=(
+            "Undo a specific reversible action by history ID or action ID "
+            "(supports --dry-run and --json; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
+        "--execute",
+        metavar="ACTION_ID",
+        type=str,
+        default=None,
+        help=(
+            "Explicitly opt in to execute ONE planned safe action by its Action ID "
+            "from a fresh scan (prompts for 'yes' confirmation unless --yes is passed; "
+            "supports --dry-run)"
+        ),
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt when paired with --execute (ignored otherwise)",
     )
     parser.add_argument(
         "--all",
         "-a",
         action="store_true",
-        help="Show all candidates in every section without truncation",
+        help="Show all candidates or history records without truncation",
     )
     parser.add_argument(
         "--json",
         "-j",
         action="store_true",
         help=(
-            "Print complete report, cleanup intelligence buckets, previews, "
-            "planned actions, and dry-run results as structured JSON"
+            "Print complete report, planned actions, history, execution, or undo result "
+            "as structured JSON"
         ),
     )
     parser.add_argument(
@@ -535,6 +587,385 @@ def _resolve_dry_run_pairs(
                 resolved.append((actions[idx], val))
 
     return resolved
+
+
+def render_planned_actions(
+    planned_actions: Sequence[ProposedAction],
+    dry_run_entries: Optional[Any] = None,
+    home_dir: Optional[str] = None,
+) -> None:
+    """
+    Render the strictly read-only list of planned safe actions along with their
+    exact Action IDs for explicit opt-in preview or execution.
+    """
+    print_header("PLANNED SAFE ACTIONS (READ-ONLY — NO FILES MODIFIED)")
+
+    pairs = _resolve_dry_run_pairs(planned_actions, dry_run_entries, home_dir=home_dir)
+    if not pairs:
+        print("  No planned safe actions available.")
+        return
+
+    ready_count = 0
+    blocked_count = 0
+    for idx, (action, validation) in enumerate(pairs, 1):
+        if validation.valid:
+            ready_count += 1
+            status = "READY"
+        else:
+            blocked_count += 1
+            status = f"BLOCKED: {validation.reason or 'Validation failed'}"
+
+        desc = _sanitize_display_text(action.description or action.action_type)
+        print(f"  {idx}. [{status}] {desc}")
+        print(f"     Action ID:  {action.id}")
+        print(f"     Action:     {action.action_type}")
+        print(f"     Target:     {action.target}")
+        reclaim_bytes = _get_int_field(action.metadata, "estimated_reclaim_bytes")
+        if reclaim_bytes > 0:
+            print(f"     Reclaim:    ~{format_bytes(reclaim_bytes)}")
+        print(
+            f"     Details:    Risk: {action.risk} | Reversible: {action.reversible} "
+            f"| Admin: {action.requires_admin}"
+        )
+        print()
+
+    print(
+        f"  Summary: {ready_count} ready, {blocked_count} blocked "
+        "(0 files modified, 0 commands executed)."
+    )
+    if ready_count > 0:
+        print("  Tip: preview one action with: python main.py --execute <ACTION_ID> --dry-run")
+        print("  Tip: execute one action with: python main.py --execute <ACTION_ID>")
+
+
+def render_history(
+    records: Sequence[Dict[str, Any]],
+    show_all: bool = False,
+) -> None:
+    """Render recorded action execution history in read-only terminal format."""
+    print_header("ACTION EXECUTION HISTORY (READ-ONLY)")
+
+    items = list(records or [])
+    if not items:
+        print("  No recorded actions found in history.")
+        return
+
+    # Display newest records first.
+    ordered = list(reversed(items))
+    limit = len(ordered) if show_all else _HISTORY_DEFAULT_LIMIT
+    displayed = ordered[:limit]
+
+    undoable_count = sum(
+        1
+        for rec in items
+        if rec.get("success") is True
+        and rec.get("reversible") is True
+        and rec.get("undone") is False
+    )
+
+    for idx, rec in enumerate(displayed, 1):
+        if rec.get("undone") is True:
+            status = "UNDONE"
+        elif rec.get("success") is True:
+            status = "SUCCESS"
+        else:
+            status = "FAILED"
+
+        rec_id = rec.get("id") or "-"
+        act_id = rec.get("action_id") or "-"
+        ts = rec.get("timestamp") or "Unknown"
+        act_type = rec.get("action_type") or "unknown"
+        reversible = bool(rec.get("reversible"))
+
+        print(f"  {idx}. [{status}] {act_type}  ({ts})")
+        print(f"     History ID: {rec_id}")
+        print(f"     Action ID:  {act_id}")
+        if rec.get("target"):
+            print(f"     Target:     {rec['target']}")
+        if rec.get("original_path") and rec.get("original_path") != rec.get("target"):
+            print(f"     Original:   {rec['original_path']}")
+        if rec.get("new_path"):
+            print(f"     Moved To:   {rec['new_path']}")
+        print(f"     Reversible: {reversible}")
+        if rec.get("message"):
+            print(f"     Message:    {rec['message']}")
+        if rec.get("error"):
+            print(f"     Error:      {rec['error']}")
+        if rec.get("undone") is True and rec.get("undone_at"):
+            print(f"     Undone At:  {rec['undone_at']}")
+        print()
+
+    if len(ordered) > limit:
+        print(f"  ... and {len(ordered) - limit} older record(s) (use --all to view all)")
+
+    print(f"  Summary: {len(items)} recorded action(s), {undoable_count} reversible and undoable.")
+    if undoable_count > 0:
+        print("  Tip: preview undo with: python main.py --undo-last --dry-run")
+        print("  Tip: undo specific record with: python main.py --undo <HISTORY_ID>")
+
+
+def _emit_cli_error(message: str, as_json: bool = False, extra: Optional[Dict[str, Any]] = None) -> None:
+    if as_json:
+        payload: Dict[str, Any] = {"success": False, "error": message}
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+
+
+def handle_history_command(
+    as_json: bool = False,
+    show_all: bool = False,
+    home_dir: Optional[str] = None,
+    history_path: Optional[str] = None,
+) -> int:
+    """Strictly read-only handler for `--history`. Never runs a system scan."""
+    try:
+        records = load_history(history_path=history_path, home_dir=home_dir)
+    except (ValueError, OSError) as exc:
+        err = str(exc) or exc.__class__.__name__
+        _emit_cli_error(f"Failed to read action history: {err}", as_json=as_json)
+        return 1
+
+    if as_json:
+        effective_path = history_path if history_path is not None else get_history_path(home_dir=home_dir)
+        payload = {
+            "history_path": effective_path,
+            "count": len(records),
+            "records": records,
+        }
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    render_history(records, show_all=show_all)
+    return 0
+
+
+def handle_undo_command(
+    action_id: Optional[str] = None,
+    dry_run: bool = False,
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    history_path: Optional[str] = None,
+) -> int:
+    """Handler for `--undo-last` and `--undo ACTION_ID`. Never runs a system scan."""
+    if action_id is None:
+        result = undo_last_action(
+            dry_run=dry_run,
+            home_dir=home_dir,
+            history_path=history_path,
+        )
+    else:
+        if not isinstance(action_id, str) or not action_id.strip():
+            _emit_cli_error("Action ID for --undo must be a non-empty string.", as_json=as_json)
+            return 1
+        result = undo_action(
+            action_id.strip(),
+            dry_run=dry_run,
+            home_dir=home_dir,
+            history_path=history_path,
+        )
+
+    if as_json:
+        print(json.dumps(result.to_dict(), indent=2, default=str))
+        return 0 if result.success else 1
+
+    if dry_run:
+        print_header("UNDO ACTION PREVIEW (DRY-RUN — NO FILES MODIFIED)")
+    else:
+        print_header("UNDO ACTION RESULT")
+
+    if result.success:
+        status = "DRY-RUN OK" if dry_run else "RESTORED"
+    else:
+        status = "FAILED"
+
+    print(f"  Status:     {status}")
+    if result.action_id:
+        print(f"  Record ID:  {result.action_id}")
+    print(f"  Action:     {result.action_type}")
+    if result.original_path:
+        print(f"  From:       {result.original_path}")
+    if result.new_path:
+        print(f"  To:         {result.new_path}")
+    print(f"  Message:    {result.message}")
+    if result.error:
+        print(f"  Error:      {result.error}")
+    if dry_run and result.success:
+        print("  Tip: re-run without --dry-run to restore this item.")
+
+    return 0 if result.success else 1
+
+
+def handle_execute_command(
+    action_id: str,
+    dry_run: bool = False,
+    assume_yes: bool = False,
+    as_json: bool = False,
+    include_vendor_probes: bool = True,
+    home_dir: Optional[str] = None,
+    history_path: Optional[str] = None,
+    input_fn: Callable[[str], str] = input,
+) -> int:
+    """
+    Explicitly opt in to execute ONE planned safe action matching `action_id`
+    from a fresh scan. Validates before execution and requires explicit 'yes'
+    confirmation unless `assume_yes=True` or `dry_run=True`.
+    """
+    if not isinstance(action_id, str) or not action_id.strip():
+        _emit_cli_error("Action ID for --execute must be a non-empty string.", as_json=as_json)
+        return 1
+
+    target_action_id = action_id.strip()
+    progress_stream = sys.stderr
+    _emit_progress(
+        progress_stream,
+        f"Running fresh read-only scan to locate planned action '{target_action_id}'...",
+    )
+
+    diagnostics = run_diagnostics(
+        include_vendor_probes=include_vendor_probes,
+        dry_run=True,
+        home_dir=home_dir,
+        progress_stream=progress_stream,
+    )
+
+    matched_entry: Optional[Tuple[ProposedAction, ValidationResult, ActionResult]] = None
+    for entry in diagnostics["dry_run_entries"]:
+        if entry[0].id == target_action_id:
+            matched_entry = entry
+            break
+
+    if matched_entry is None:
+        err = (
+            f"Action ID '{target_action_id}' was not found among current planned actionable "
+            "proposals (it may be invalid, stale, or not actionable/blocked). "
+            "Run with --actions to view current Action IDs."
+        )
+        _emit_cli_error(
+            err,
+            as_json=as_json,
+            extra={"dry_run": dry_run, "action_id": target_action_id, "message": err},
+        )
+        return 1
+
+    action, validation, preview_result = matched_entry
+    preview_text = format_dry_run_preview(action, validation, home_dir=home_dir)
+
+    if not validation.valid:
+        if as_json:
+            print(json.dumps(preview_result.to_dict(), indent=2, default=str))
+        else:
+            print_header("ACTION EXECUTION BLOCKED (NO FILES MODIFIED)")
+            print(preview_text)
+            print(
+                f"\n  Action '{action.id}' failed pre-execution validation and was not executed."
+            )
+        return 1
+
+    if not as_json:
+        print_header("PLANNED ACTION PREVIEW")
+        print(preview_text)
+    elif not dry_run and not assume_yes:
+        # Keep stdout reserved for JSON while still showing the user what they are confirming.
+        sys.stderr.write(f"{preview_text}\n")
+        sys.stderr.flush()
+
+    if dry_run:
+        if as_json:
+            print(json.dumps(preview_result.to_dict(), indent=2, default=str))
+        else:
+            print("\n  Dry-run only — action was NOT executed (0 files modified, 0 commands executed).")
+        return 0
+
+    if not assume_yes:
+        prompt = "Type 'yes' to execute this action: "
+        try:
+            if as_json and input_fn is input:
+                sys.stderr.write(prompt)
+                sys.stderr.flush()
+                response = input()
+            else:
+                response = input_fn(prompt)
+        except (EOFError, KeyboardInterrupt):
+            response = ""
+
+        if not isinstance(response, str) or response.strip().lower() != "yes":
+            cancel_msg = "Execution cancelled by user (0 files modified, 0 commands executed)."
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "success": False,
+                            "cancelled": True,
+                            "dry_run": False,
+                            "action_id": action.id,
+                            "action_type": action.action_type,
+                            "target": action.target,
+                            "message": cancel_msg,
+                            "error": None,
+                        },
+                        indent=2,
+                        default=str,
+                    )
+                )
+            else:
+                print(f"\n  {cancel_msg}")
+            return 1
+
+    result = execute_action(
+        action,
+        dry_run=False,
+        snapshot=diagnostics["snapshot"],
+        home_dir=home_dir,
+        history_path=history_path,
+    )
+
+    history_id: Optional[str] = None
+    if result.success:
+        try:
+            rec = get_record_by_id(action.id, history_path=history_path, home_dir=home_dir)
+            if (
+                isinstance(rec, dict)
+                and rec.get("action_id") == action.id
+                and rec.get("undone") is False
+                and rec.get("new_path") == result.new_path
+                and isinstance(rec.get("id"), str)
+                and rec["id"].strip()
+            ):
+                history_id = rec["id"]
+        except (ValueError, OSError):
+            history_id = None
+
+    undo_ref = history_id or result.action_id
+
+    if as_json:
+        payload = result.to_dict()
+        if history_id is not None:
+            payload["history_id"] = history_id
+        print(json.dumps(payload, indent=2, default=str))
+        return 0 if result.success else 1
+
+    print_header("ACTION EXECUTION RESULT")
+    print(f"  Status:     {'SUCCESS' if result.success else 'FAILED'}")
+    print(f"  Action ID:  {result.action_id}")
+    if history_id is not None:
+        print(f"  History ID: {history_id}")
+    print(f"  Action:     {result.action_type}")
+    print(f"  Target:     {result.target}")
+    if result.original_path:
+        print(f"  From:       {result.original_path}")
+    if result.new_path:
+        print(f"  To:         {result.new_path}")
+    print(f"  Reversible: {result.reversible}")
+    print(f"  Message:    {result.message}")
+    if result.error:
+        print(f"  Error:      {result.error}")
+    if result.success and result.reversible:
+        print(f"  Tip: undo with: python main.py --undo {undo_ref}")
+
+    return 0 if result.success else 1
 
 
 def render_dry_run_preview(
@@ -896,13 +1327,112 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    has_execute = args.execute is not None
+    has_undo = args.undo is not None
+    has_undo_last = bool(args.undo_last)
+    has_history = bool(args.history)
+
+    # Refuse conflicting primary action modes cleanly.
+    if has_execute and (has_undo or has_undo_last):
+        _emit_cli_error(
+            "Cannot combine --execute with --undo or --undo-last.",
+            as_json=args.json,
+        )
+        return 1
+    if has_undo and has_undo_last:
+        _emit_cli_error(
+            "Cannot combine --undo with --undo-last.",
+            as_json=args.json,
+        )
+        return 1
+    if has_history and (has_execute or has_undo or has_undo_last):
+        _emit_cli_error(
+            "Cannot combine --history with --execute, --undo, or --undo-last.",
+            as_json=args.json,
+        )
+        return 1
+
+    # Read-only history view (skips full system scan).
+    if has_history:
+        return handle_history_command(
+            as_json=args.json,
+            show_all=args.all,
+        )
+
+    # Opt-in undo/restore modes (skip full system scan; support --dry-run and --json).
+    if has_undo_last:
+        return handle_undo_command(
+            action_id=None,
+            dry_run=args.dry_run,
+            as_json=args.json,
+        )
+    if has_undo:
+        return handle_undo_command(
+            action_id=args.undo,
+            dry_run=args.dry_run,
+            as_json=args.json,
+        )
+
+    # Opt-in single-action execution mode (fresh scan + confirmation unless --yes / --dry-run).
+    if has_execute:
+        return handle_execute_command(
+            action_id=args.execute,
+            dry_run=args.dry_run,
+            assume_yes=args.yes,
+            as_json=args.json,
+            include_vendor_probes=not args.no_vendor_probes,
+        )
+
     # Emit stage progress to stderr so stdout remains clean for terminal or --json output.
     progress_stream = sys.stderr
+
+    # Read-only planned actions listing mode (when --actions is used without --scan).
+    if args.actions and not args.scan:
+        _emit_progress(progress_stream, "Running read-only scan to list planned safe actions...")
+        diagnostics = run_diagnostics(
+            include_vendor_probes=not args.no_vendor_probes,
+            dry_run=True,
+            progress_stream=progress_stream,
+        )
+        if args.json or args.output:
+            actions_payload = {
+                "timestamp": diagnostics["snapshot"].get("timestamp"),
+                "planned_actions": [
+                    a.to_dict() if hasattr(a, "to_dict") else a
+                    for a in diagnostics["planned_actions"]
+                ],
+                "dry_run_results": [
+                    r.to_dict() if hasattr(r, "to_dict") else r
+                    for r in diagnostics["dry_run_results"]
+                ],
+            }
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as fp:
+                    json.dump(actions_payload, fp, indent=2, default=str)
+                _emit_progress(
+                    progress_stream,
+                    f"Planned actions report saved to: {args.output}",
+                )
+            if args.json:
+                print(json.dumps(actions_payload, indent=2, default=str))
+                return 0
+
+        render_planned_actions(
+            diagnostics["planned_actions"],
+            diagnostics["dry_run_entries"],
+        )
+        if args.dry_run:
+            render_dry_run_preview(
+                diagnostics["planned_actions"],
+                dry_run_entries=diagnostics["dry_run_entries"],
+            )
+        return 0
+
     _emit_progress(progress_stream, "Running comprehensive read-only system diagnostics scan...")
 
     diagnostics = run_diagnostics(
         include_vendor_probes=not args.no_vendor_probes,
-        dry_run=args.dry_run,
+        dry_run=(args.dry_run or args.actions),
         progress_stream=progress_stream,
     )
 
@@ -932,6 +1462,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         planned_actions=diagnostics["planned_actions"],
         dry_run_entries=diagnostics["dry_run_entries"],
     )
+    if args.actions:
+        render_planned_actions(
+            diagnostics["planned_actions"],
+            diagnostics["dry_run_entries"],
+        )
     return 0
 
 

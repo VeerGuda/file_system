@@ -11,9 +11,12 @@ they never read or mutate real user files.
 import io
 import json
 import os
+import sys
 import pytest
 
 import main as cli
+from Actions.executor import execute_action
+from Actions.history import append_history_record, get_history_path, load_history
 from Actions.models import ActionResult, ProposedAction, ValidationResult
 from Actions.validator import validate_action as real_validate_action
 from cleaners.base import CommandOutput
@@ -586,3 +589,573 @@ def test_main_scan_dry_run_json_output_no_vendor_probes(tmp_path, monkeypatch, c
     assert orphan_cache.exists()
     assert docs_file.exists()
     assert not (home / ".Trash").exists()
+
+
+# ===========================================================================
+# Option 2 Part 2 CLI: --actions, --history, --undo, --undo-last, --execute
+# ===========================================================================
+
+
+def _setup_isolated_cli_env(tmp_path, monkeypatch):
+    """Create an isolated fake HOME + snapshot and block real vendor probes."""
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    snap, dmg, orphan_cache, docs_file = _make_local_snapshot(home)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "build_snapshot", lambda: snap)
+
+    def fail_probe(*args, **kwargs):
+        raise AssertionError("Vendor probe must not run during isolated CLI tests")
+
+    monkeypatch.setattr("Analysis.cleanup.run_readonly_probe", fail_probe)
+    return home, snap, dmg, orphan_cache, docs_file
+
+
+def _get_planned_move_action_id(home, snap):
+    """Discover the exact planned move_to_trash Action ID via read-only diagnostics."""
+    diag = cli.run_diagnostics(
+        snapshot=snap,
+        include_vendor_probes=False,
+        include_local_inspections=False,
+        dry_run=True,
+        home_dir=str(home),
+    )
+    for act in diag["planned_actions"]:
+        if act.action_type == "move_to_trash":
+            return act.id
+    raise AssertionError("Expected a planned move_to_trash action in synthetic snapshot")
+
+
+def test_build_parser_option2_flags():
+    parser = cli.build_parser()
+
+    defaults = parser.parse_args([])
+    assert defaults.actions is False
+    assert defaults.history is False
+    assert defaults.undo_last is False
+    assert defaults.undo is None
+    assert defaults.execute is None
+    assert defaults.yes is False
+
+    parsed = parser.parse_args([
+        "--actions",
+        "--history",
+        "--undo-last",
+        "--undo",
+        "hist-123",
+        "--execute",
+        "act-456",
+        "--yes",
+    ])
+    assert parsed.actions is True
+    assert parsed.history is True
+    assert parsed.undo_last is True
+    assert parsed.undo == "hist-123"
+    assert parsed.execute == "act-456"
+    assert parsed.yes is True
+
+
+# ---------------------------------------------------------------------------
+# --actions
+# ---------------------------------------------------------------------------
+
+
+def test_cli_actions_readonly_text_and_json(tmp_path, monkeypatch, capsys):
+    home, snap, dmg, orphan_cache, docs_file = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    before_dmg_stat = os.lstat(dmg)
+    expected_move_id = _get_planned_move_action_id(home, snap)
+
+    # 1. Text mode
+    rc = cli.main(["--actions", "--no-vendor-probes"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "PLANNED SAFE ACTIONS (READ-ONLY — NO FILES MODIFIED)" in captured.out
+    assert f"Action ID:  {expected_move_id}" in captured.out
+    assert "[READY]" in captured.out
+    assert "(0 files modified, 0 commands executed)." in captured.out
+
+    # 2. JSON mode
+    rc_json = cli.main(["--actions", "--json", "--no-vendor-probes"])
+    assert rc_json == 0
+    captured_json = capsys.readouterr()
+    payload = json.loads(captured_json.out)
+    assert payload["timestamp"] == snap["timestamp"]
+    assert len(payload["planned_actions"]) >= 2
+    assert any(a["id"] == expected_move_id for a in payload["planned_actions"])
+    assert len(payload["dry_run_results"]) == len(payload["planned_actions"])
+    assert all(r["dry_run"] is True for r in payload["dry_run_results"])
+
+    # Zero disk mutations
+    assert dmg.exists() and os.lstat(dmg).st_mtime == before_dmg_stat.st_mtime
+    assert orphan_cache.exists()
+    assert docs_file.exists()
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+# ---------------------------------------------------------------------------
+# --history
+# ---------------------------------------------------------------------------
+
+
+def test_cli_history_empty_skips_scan_and_creates_nothing(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called by --history")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    rc = cli.main(["--history"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "ACTION EXECUTION HISTORY (READ-ONLY)" in out
+    assert "No recorded actions found in history." in out
+    assert not (home / ".file_cleanup").exists()
+
+    rc_json = cli.main(["--history", "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 0
+    assert payload["records"] == []
+    assert payload["history_path"] == get_history_path(home_dir=str(home))
+    assert not (home / ".file_cleanup").exists()
+
+
+def test_cli_history_populated_truncation_all_and_json_skips_scan(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called by --history")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    # Create 23 records (> default _HISTORY_DEFAULT_LIMIT of 20)
+    for idx in range(1, 24):
+        append_history_record(
+            {
+                "id": f"hist-rec-{idx:02d}",
+                "action_id": f"act-rec-{idx:02d}",
+                "timestamp": f"2026-01-{idx:02d}T12:00:00Z",
+                "action_type": "move_to_trash",
+                "target": str(home / "Downloads" / f"item_{idx:02d}.dmg"),
+                "original_path": str(home / "Downloads" / f"item_{idx:02d}.dmg"),
+                "new_path": str(home / ".Trash" / f"item_{idx:02d}.dmg"),
+                "success": idx != 22,
+                "reversible": True,
+                "undone": idx == 23,
+                "undone_at": "2026-01-24T00:00:00Z" if idx == 23 else None,
+                "source_recommendation_id": f"rec-{idx:02d}",
+                "message": f"Record message {idx:02d}",
+                "error": "simulated error" if idx == 22 else None,
+            },
+            home_dir=str(home),
+        )
+
+    # Default truncated output (20 newest records)
+    rc = cli.main(["--history"])
+    assert rc == 0
+    out_trunc = capsys.readouterr().out
+    assert "hist-rec-23" in out_trunc
+    assert "[UNDONE]" in out_trunc
+    assert "[FAILED]" in out_trunc
+    assert "[SUCCESS]" in out_trunc
+    assert "hist-rec-04" in out_trunc
+    assert "hist-rec-03" not in out_trunc
+    assert "... and 3 older record(s) (use --all to view all)" in out_trunc
+    assert "Summary: 23 recorded action(s), 21 reversible and undoable." in out_trunc
+
+    # --all displays all 23 records without truncation notice
+    rc_all = cli.main(["--history", "--all"])
+    assert rc_all == 0
+    out_all = capsys.readouterr().out
+    assert "hist-rec-01" in out_all
+    assert "hist-rec-23" in out_all
+    assert "use --all to view all" not in out_all
+
+    # --json returns complete records payload
+    rc_json = cli.main(["--history", "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 23
+    assert len(payload["records"]) == 23
+    assert payload["records"][0]["id"] == "hist-rec-01"
+    assert payload["records"][-1]["id"] == "hist-rec-23"
+
+
+def test_cli_history_corrupt_file_returns_1_and_skips_scan(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called by --history")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    hist_file = get_history_path(home_dir=str(home))
+    os.makedirs(os.path.dirname(hist_file), exist_ok=True)
+    with open(hist_file, "w", encoding="utf-8") as fh:
+        fh.write("{broken json")
+
+    rc = cli.main(["--history"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "Error:" in captured.err
+
+    rc_json = cli.main(["--history", "--json"])
+    assert rc_json == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["success"] is False
+    assert err_payload["error"]
+
+    # Corrupt file untouched
+    assert open(hist_file, encoding="utf-8").read() == "{broken json"
+
+
+# ---------------------------------------------------------------------------
+# --undo-last and --undo <id>
+# ---------------------------------------------------------------------------
+
+
+def test_cli_undo_last_and_undo_by_id_dry_run_real_json_and_double_undo(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called by --undo or --undo-last")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    # Seed two real reversible executions strictly inside tmp_path
+    file1 = home / "Downloads" / "first.dmg"
+    file2 = home / "Downloads" / "second.dmg"
+    file1.parent.mkdir(parents=True)
+    file1.write_bytes(b"first-payload")
+    file2.write_bytes(b"second-payload")
+
+    r1 = execute_action(
+        ProposedAction(
+            id="act-u1",
+            action_type="move_to_trash",
+            target=str(file1),
+            source_recommendation_id="rec-u1",
+        ),
+        dry_run=False,
+        home_dir=str(home),
+    )
+    r2 = execute_action(
+        ProposedAction(
+            id="act-u2",
+            action_type="move_to_trash",
+            target=str(file2),
+            source_recommendation_id="rec-u2",
+        ),
+        dry_run=False,
+        home_dir=str(home),
+    )
+    assert r1.success and r2.success
+    hist = load_history(home_dir=str(home))
+    rec1_id = hist[0]["id"]
+    rec2_id = hist[1]["id"]
+
+    # 1. --undo-last --dry-run -> preview only, zero mutations
+    rc_dry = cli.main(["--undo-last", "--dry-run"])
+    assert rc_dry == 0
+    out_dry = capsys.readouterr().out
+    assert "UNDO ACTION PREVIEW (DRY-RUN — NO FILES MODIFIED)" in out_dry
+    assert "DRY-RUN OK" in out_dry
+    assert "WOULD RESTORE" in out_dry
+    assert not file2.exists()
+    assert os.path.isfile(r2.new_path)
+    assert load_history(home_dir=str(home))[1]["undone"] is False
+
+    # 2. --undo <id> --dry-run --json -> clean JSON preview, zero mutations
+    rc_dry_json = cli.main(["--undo", rec1_id, "--dry-run", "--json"])
+    assert rc_dry_json == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["success"] is True
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["action_id"] == rec1_id
+    assert dry_payload["new_path"] == str(file1)
+    assert not file1.exists()
+
+    # 3. Real --undo-last restores file2
+    rc_last = cli.main(["--undo-last"])
+    assert rc_last == 0
+    out_last = capsys.readouterr().out
+    assert "UNDO ACTION RESULT" in out_last
+    assert "RESTORED" in out_last
+    assert file2.is_file() and file2.read_bytes() == b"second-payload"
+    assert not os.path.lexists(r2.new_path)
+    assert load_history(home_dir=str(home))[1]["undone"] is True
+
+    # 4. Real --undo <id> --json restores file1
+    rc_id_json = cli.main(["--undo", rec1_id, "--json"])
+    assert rc_id_json == 0
+    id_payload = json.loads(capsys.readouterr().out)
+    assert id_payload["success"] is True
+    assert id_payload["dry_run"] is False
+    assert id_payload["action_id"] == rec1_id
+    assert id_payload["new_path"] == str(file1)
+    assert file1.is_file() and file1.read_bytes() == b"first-payload"
+    assert not os.path.lexists(r1.new_path)
+    assert load_history(home_dir=str(home))[0]["undone"] is True
+
+    # 5. Double-undo returns exit code 1 (both --undo <id> and --undo-last)
+    rc_dup = cli.main(["--undo", rec1_id])
+    assert rc_dup == 1
+    out_dup = capsys.readouterr().out
+    assert "FAILED" in out_dup
+    assert "already been undone" in out_dup
+
+    rc_dup_last = cli.main(["--undo-last", "--json"])
+    assert rc_dup_last == 1
+    dup_last_payload = json.loads(capsys.readouterr().out)
+    assert dup_last_payload["success"] is False
+    assert "No reversible actions available" in (dup_last_payload["error"] or "")
+
+
+# ---------------------------------------------------------------------------
+# --execute <id>
+# ---------------------------------------------------------------------------
+
+
+def test_cli_execute_unknown_id_returns_1_with_no_mutations(tmp_path, monkeypatch, capsys):
+    home, _, dmg, orphan_cache, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+
+    rc = cli.main(["--execute", "act-does-not-exist", "--yes", "--no-vendor-probes"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "was not found" in captured.err
+
+    rc_json = cli.main([
+        "--execute",
+        "act-does-not-exist",
+        "--yes",
+        "--json",
+        "--no-vendor-probes",
+    ])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert payload["action_id"] == "act-does-not-exist"
+
+    assert dmg.exists()
+    assert orphan_cache.exists()
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+def test_cli_execute_blocked_action_returns_1_with_no_mutations(tmp_path, monkeypatch, capsys):
+    home, snap, dmg, orphan_cache, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+
+    # Replace dmg with a symlink to a real file so validation blocks it at Gate 4 (not_symlink)
+    real_target = home / "Downloads" / "real_keep.dmg"
+    real_target.write_bytes(b"do-not-touch")
+    dmg.unlink()
+    dmg.symlink_to(real_target)
+
+    rc = cli.main(["--execute", action_id, "--yes", "--no-vendor-probes"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "ACTION EXECUTION BLOCKED (NO FILES MODIFIED)" in captured.out
+    assert "BLOCKED:" in captured.out
+
+    rc_json = cli.main(["--execute", action_id, "--yes", "--json", "--no-vendor-probes"])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert payload["dry_run"] is True
+    assert payload["error"]
+
+    # Zero mutations to symlink, real target, Trash, or history
+    assert dmg.is_symlink()
+    assert real_target.is_file() and real_target.read_bytes() == b"do-not-touch"
+    assert orphan_cache.exists()
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+def test_cli_execute_dry_run_with_yes_returns_0_and_zero_mutations(tmp_path, monkeypatch, capsys):
+    home, snap, dmg, orphan_cache, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+    before_stat = os.lstat(dmg)
+
+    rc = cli.main(["--execute", action_id, "--dry-run", "--yes", "--no-vendor-probes"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "PLANNED ACTION PREVIEW" in captured.out
+    assert "WOULD MOVE" in captured.out
+    assert "Dry-run only — action was NOT executed" in captured.out
+
+    rc_json = cli.main([
+        "--execute",
+        action_id,
+        "--dry-run",
+        "--yes",
+        "--json",
+        "--no-vendor-probes",
+    ])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is True
+    assert payload["dry_run"] is True
+    assert payload["action_id"] == action_id
+
+    # Zero mutations despite --yes
+    assert dmg.exists() and os.lstat(dmg).st_mtime == before_stat.st_mtime
+    assert orphan_cache.exists()
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+@pytest.mark.parametrize(
+    "stdin_text",
+    [
+        "no\n",
+        "y\n",
+        "\n",
+        "",  # triggers EOFError on built-in input()
+    ],
+)
+def test_cli_execute_interactive_cancel_returns_1_with_no_mutations(
+    tmp_path, monkeypatch, capsys, stdin_text
+):
+    home, snap, dmg, _, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_text))
+
+    rc = cli.main(["--execute", action_id, "--no-vendor-probes"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "Execution cancelled by user" in captured.out
+    assert dmg.exists()
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+def test_cli_execute_interactive_yes_whitespace_executes_and_prints_undo_tip(
+    tmp_path, monkeypatch, capsys
+):
+    home, snap, dmg, _, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("  YES  \n"))
+
+    rc = cli.main(["--execute", action_id, "--no-vendor-probes"])
+    assert rc == 0
+    captured = capsys.readouterr()
+
+    hist = load_history(home_dir=str(home))
+    assert len(hist) == 1
+    hist_id = hist[0]["id"]
+    assert hist[0]["action_id"] == action_id
+    assert hist[0]["success"] is True
+    assert hist[0]["undone"] is False
+
+    assert "ACTION EXECUTION RESULT" in captured.out
+    assert "Status:     SUCCESS" in captured.out
+    assert f"History ID: {hist_id}" in captured.out
+    assert f"Tip: undo with: python main.py --undo {hist_id}" in captured.out
+
+    assert not dmg.exists()
+    assert (home / ".Trash" / "OldApp.dmg").is_file()
+
+
+def test_cli_execute_json_without_yes_prompts_to_stderr_and_stdout_is_clean_json(
+    tmp_path, monkeypatch, capsys
+):
+    home, snap, dmg, _, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+
+    # 1. Cancel interactively under --json using real built-in input + mocked sys.stdin
+    monkeypatch.setattr(sys, "stdin", io.StringIO("no\n"))
+    rc_cancel = cli.main(["--execute", action_id, "--json", "--no-vendor-probes"])
+    assert rc_cancel == 1
+    cap_cancel = capsys.readouterr()
+    assert "Type 'yes' to execute this action:" in cap_cancel.err
+    assert "WOULD MOVE" in cap_cancel.err
+    cancel_payload = json.loads(cap_cancel.out)
+    assert cancel_payload["success"] is False
+    assert cancel_payload["cancelled"] is True
+    assert dmg.exists()
+    assert not (home / ".Trash").exists()
+
+    # 2. Confirm interactively under --json using real built-in input + mocked sys.stdin
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
+    rc_ok = cli.main(["--execute", action_id, "--json", "--no-vendor-probes"])
+    assert rc_ok == 0
+    cap_ok = capsys.readouterr()
+    assert "Type 'yes' to execute this action:" in cap_ok.err
+    assert "WOULD MOVE" in cap_ok.err
+    ok_payload = json.loads(cap_ok.out)
+    assert ok_payload["success"] is True
+    assert ok_payload["dry_run"] is False
+    assert ok_payload["action_id"] == action_id
+    assert ok_payload["history_id"].startswith("hist-")
+    assert not dmg.exists()
+    assert (home / ".Trash" / "OldApp.dmg").is_file()
+
+
+def test_cli_execute_yes_json_non_interactive(tmp_path, monkeypatch, capsys):
+    home, snap, dmg, _, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+    action_id = _get_planned_move_action_id(home, snap)
+    # Empty stdin ensures --yes truly skips interactive prompt
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    rc = cli.main(["--execute", action_id, "--yes", "--json", "--no-vendor-probes"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Type 'yes' to execute this action:" not in captured.err
+    payload = json.loads(captured.out)
+    assert payload["success"] is True
+    assert payload["dry_run"] is False
+    assert payload["action_id"] == action_id
+    assert payload["history_id"].startswith("hist-")
+    assert payload["new_path"] == str(home / ".Trash" / "OldApp.dmg")
+    assert not dmg.exists()
+    assert (home / ".Trash" / "OldApp.dmg").is_file()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--execute", "act-1", "--undo", "hist-1"],
+        ["--execute", "act-1", "--undo-last"],
+        ["--undo", "hist-1", "--undo-last"],
+        ["--history", "--execute", "act-1"],
+        ["--history", "--undo", "hist-1"],
+        ["--history", "--undo-last"],
+    ],
+)
+def test_cli_conflicting_primary_flags_return_1_without_scanning(
+    tmp_path, monkeypatch, capsys, argv
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called on conflicting CLI flags")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    rc = cli.main(argv)
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+
+    rc_json = cli.main([*argv, "--json"])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert payload["error"]
+

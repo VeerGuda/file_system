@@ -268,7 +268,7 @@ def _planned_destination_path(
         else os.path.expanduser("~")
     )
     base = os.path.basename(action.target.rstrip("/")) or action.target
-    subdir = ".Trash" if action.action_type == "move_to_trash" else ".file_cleanup_quarantine"
+    subdir = ".Trash" if action.action_type == "move_to_trash" else os.path.join(".file_cleanup", "quarantine")
     return os.path.join(effective_home, subdir, base)
 
 
@@ -303,7 +303,7 @@ def format_dry_run_preview(
         if home_dir is not None and dest_path is not None:
             lines.append(f"  Destination: {dest_path}")
     elif action.action_type == "quarantine_file":
-        lines.append(f"WOULD QUARANTINE {action.target} TO ~/.file_cleanup_quarantine/{base}")
+        lines.append(f"WOULD QUARANTINE {action.target} TO ~/.file_cleanup/quarantine/{base}")
         if home_dir is not None and dest_path is not None:
             lines.append(f"  Destination: {dest_path}")
     elif action.action_type == "native_cleanup":

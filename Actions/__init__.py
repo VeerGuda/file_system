@@ -1,6 +1,6 @@
 """
 Actions package: structured, validated cleanup action models, planner, validator,
-history storage, and reversible executor.
+history storage, reversible executor, and undo engine.
 """
 
 import importlib
@@ -31,6 +31,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "get_record_by_id": ("Actions.history", "get_record_by_id"),
     "get_last_reversible_record": ("Actions.history", "get_last_reversible_record"),
     "mark_record_undone": ("Actions.history", "mark_record_undone"),
+    "REVERSIBLE_UNDO_ACTION_TYPES": ("Actions.undo", "REVERSIBLE_UNDO_ACTION_TYPES"),
+    "validate_undo": ("Actions.undo", "validate_undo"),
+    "undo_action": ("Actions.undo", "undo_action"),
+    "undo_last_action": ("Actions.undo", "undo_last_action"),
 }
 
 __all__ = [
@@ -53,6 +57,10 @@ __all__ = [
     "get_record_by_id",
     "get_last_reversible_record",
     "mark_record_undone",
+    "REVERSIBLE_UNDO_ACTION_TYPES",
+    "validate_undo",
+    "undo_action",
+    "undo_last_action",
 ]
 
 
