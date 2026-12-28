@@ -8,6 +8,7 @@ classification, local macOS inspections, vendor-native read-only probes,
 recipe enrichment, scoring, and preview summaries.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import math
 import os
@@ -465,6 +466,86 @@ def _merge_and_deduplicate_candidates(
     return merged
 
 
+def _record_precomputed_size(
+    sizes: Dict[str, int],
+    raw_path: Any,
+    raw_size: Any,
+    home_logical: str,
+) -> None:
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.strip()
+        or "\x00" in raw_path
+        or _has_raw_parent_traversal(raw_path)
+    ):
+        return
+    if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size < 0:
+        return
+
+    expanded = _expand_user_path(raw_path.strip(), home_logical)
+    norm = _normalize_path(expanded)
+    sizes[norm] = raw_size
+
+    try:
+        if not os.path.islink(norm):
+            resolved = _normalize_path(os.path.realpath(norm))
+            sizes[resolved] = raw_size
+    except OSError:
+        pass
+
+
+def _build_precomputed_sizes(
+    snapshot: Dict[str, Any],
+    home_dir: Optional[str] = None,
+) -> Dict[str, int]:
+    """Extract reusable directory sizes from snapshot['files'] to avoid redundant disk walks."""
+    files_data = snapshot.get("files")
+    if not isinstance(files_data, dict):
+        return {}
+
+    home_logical, _ = _resolve_home_roots(home_dir)
+    sizes: Dict[str, int] = {}
+
+    raw_dir_sizes = files_data.get("_dir_sizes")
+    if isinstance(raw_dir_sizes, dict):
+        for raw_path, raw_size in raw_dir_sizes.items():
+            _record_precomputed_size(sizes, raw_path, raw_size, home_logical)
+
+    for section in ("caches", "developer_caches"):
+        entries = files_data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            _record_precomputed_size(
+                sizes,
+                entry.get("path"),
+                entry.get("size_bytes"),
+                home_logical,
+            )
+
+    return sizes
+
+
+def _has_app_support_precomputed_sizes(
+    precomputed_sizes: Dict[str, int],
+    home_dir: Optional[str] = None,
+) -> bool:
+    if not precomputed_sizes:
+        return False
+    home_logical, home_resolved = _resolve_home_roots(home_dir)
+    prefixes = {
+        _normalize_path(os.path.join(home_logical, "Library", "Application Support")).rstrip("/").lower() + "/",
+        _normalize_path(os.path.join(home_resolved, "Library", "Application Support")).rstrip("/").lower() + "/",
+    }
+    for key in precomputed_sizes:
+        key_lower = _normalize_path(key).lower()
+        if any(key_lower.startswith(prefix) for prefix in prefixes):
+            return True
+    return False
+
+
 def analyze_cleanup_intelligence(
     snapshot: Optional[Dict[str, Any]],
     home_dir: Optional[str] = None,
@@ -473,6 +554,8 @@ def analyze_cleanup_intelligence(
     include_local_inspections: bool = True,
     probe_runner: Optional[ProbeRunner] = None,
     now: Optional[datetime.datetime] = None,
+    max_workers: int = 4,
+    mode: str = "deep",
 ) -> Dict[str, Any]:
     """
     Execute the full strictly read-only cleanup intelligence pipeline:
@@ -480,17 +563,51 @@ def analyze_cleanup_intelligence(
     vendor-native read-only probes, deduplication, recipe enrichment,
     scoring/ranking, read-only preview summaries, and separated reclaim totals.
     """
+    if mode not in ("quick", "deep"):
+        raise ValueError(f"Invalid mode: {mode!r}. Expected 'quick' or 'deep'.")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+        raise ValueError("max_workers must be an integer")
+
     safe_snapshot = snapshot if isinstance(snapshot, dict) else {}
+    precomputed_sizes = _build_precomputed_sizes(safe_snapshot, home_dir=home_dir)
+    shared_sizes = precomputed_sizes or None
     tagged_candidates: List[Tuple[str, CleanupCandidate]] = []
 
     if include_vendor_probes:
         runner = probe_runner or run_readonly_probe
-        for vendor_cands in (
-            inspect_homebrew(home_dir=home_dir, probe_runner=runner),
-            inspect_npm(home_dir=home_dir, probe_runner=runner),
-            inspect_pip(home_dir=home_dir, probe_runner=runner),
-            inspect_docker(probe_runner=runner),
-        ):
+        vendor_tasks: Sequence[Tuple[str, Callable[[], List[CleanupCandidate]]]] = (
+            ("homebrew", lambda: inspect_homebrew(
+                home_dir=home_dir,
+                probe_runner=runner,
+                precomputed_sizes=shared_sizes,
+            )),
+            ("npm", lambda: inspect_npm(
+                home_dir=home_dir,
+                probe_runner=runner,
+                precomputed_sizes=shared_sizes,
+            )),
+            ("pip", lambda: inspect_pip(
+                home_dir=home_dir,
+                probe_runner=runner,
+                precomputed_sizes=shared_sizes,
+            )),
+            ("docker", lambda: inspect_docker(probe_runner=runner)),
+        )
+
+        if max_workers > 1:
+            worker_count = min(max_workers, 4)
+            vendor_results: Dict[str, List[CleanupCandidate]] = {}
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                future_map = {
+                    name: executor.submit(fn) for name, fn in vendor_tasks
+                }
+                for name, _ in vendor_tasks:
+                    vendor_results[name] = future_map[name].result()
+            ordered_vendor_lists = [vendor_results[name] for name, _ in vendor_tasks]
+        else:
+            ordered_vendor_lists = [fn() for _, fn in vendor_tasks]
+
+        for vendor_cands in ordered_vendor_lists:
             tagged_candidates.extend(("vendor", cand) for cand in vendor_cands)
 
     if include_local_inspections:
@@ -509,7 +626,11 @@ def analyze_cleanup_intelligence(
         )
     )
 
-    if include_local_inspections:
+    run_orphaned_app_support = include_local_inspections and (
+        mode == "deep"
+        or _has_app_support_precomputed_sizes(precomputed_sizes, home_dir=home_dir)
+    )
+    if run_orphaned_app_support:
         tagged_candidates.extend(
             ("local_inspection", cand)
             for cand in inspect_orphaned_app_support(
@@ -517,6 +638,7 @@ def analyze_cleanup_intelligence(
                 home_dir=home_dir,
                 policy=policy,
                 now=now,
+                precomputed_sizes=shared_sizes,
             )
         )
 

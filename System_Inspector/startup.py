@@ -1,6 +1,23 @@
+from concurrent.futures import ThreadPoolExecutor
 import os
 import plistlib
+import stat
 import subprocess
+
+try:
+    from System_Inspector.cache import (
+        get_cached_signature,
+        load_metadata_cache,
+        save_metadata_cache,
+        set_cached_signature,
+    )
+except ImportError:
+    from cache import (
+        get_cached_signature,
+        load_metadata_cache,
+        save_metadata_cache,
+        set_cached_signature,
+    )
 
 
 def get_launchctl_jobs():
@@ -89,25 +106,35 @@ def get_app_developer(exec_path):
     return "Unknown / Unsigned"
 
 
-def get_startup_items(scan_dirs=None):
+def get_startup_items(scan_dirs=None, use_cache=False, max_workers=1, home_dir=None):
     """
     Scans macOS launch directories (LaunchAgents and LaunchDaemons),
     parses their property list (.plist) configurations, verifies executable paths,
     and cross-references with active launchd PIDs and live resource usage.
     """
+    scan_dirs_was_none = scan_dirs is None
+    home = os.path.expanduser("~") if home_dir is None else os.path.expanduser(home_dir)
+
     if scan_dirs is None:
         scan_dirs = [
-            ("user_agent", os.path.expanduser("~/Library/LaunchAgents")),
+            ("user_agent", os.path.join(home, "Library", "LaunchAgents")),
             ("global_agent", "/Library/LaunchAgents"),
             ("system_daemon", "/Library/LaunchDaemons"),
         ]
+
+    cache_enabled = bool(use_cache) and (scan_dirs_was_none or home_dir is not None)
+    metadata_cache = load_metadata_cache(home_dir=home_dir) if cache_enabled else None
+    dirty_sigs_cache = {"signatures": {}}
 
     launchctl_jobs = get_launchctl_jobs()
     startup_items = []
     active_pids = set()
 
-    # First pass: collect plist configurations
+    # First pass: collect plist configurations and check signature cache
     raw_items = []
+    miss_exec_stats = {}  # exec_path -> (mtime_ns, size) or (None, None)
+    miss_item_indices = []
+
     for loc_type, loc_path in scan_dirs:
         if not os.path.exists(loc_path):
             continue
@@ -146,7 +173,30 @@ def get_startup_items(scan_dirs=None):
                 disabled = bool(pl.get("Disabled", False))
 
                 binary_exists = os.path.exists(exec_path) if exec_path else False
-                dev = get_app_developer(exec_path) if exec_path else "No Executable Specified"
+                dev = None
+                needs_codesign = False
+
+                if not exec_path:
+                    dev = "No Executable Specified"
+                else:
+                    mtime_ns = None
+                    size = None
+                    if binary_exists:
+                        try:
+                            st = os.stat(exec_path)
+                            if stat.S_ISREG(st.st_mode):
+                                mtime_ns = st.st_mtime_ns
+                                size = st.st_size
+                        except OSError:
+                            pass
+
+                    if cache_enabled and mtime_ns is not None and size is not None:
+                        dev = get_cached_signature(metadata_cache, exec_path, mtime_ns, size)
+
+                    if dev is None:
+                        needs_codesign = True
+                        if exec_path not in miss_exec_stats:
+                            miss_exec_stats[exec_path] = (mtime_ns, size)
 
                 job_info = launchctl_jobs.get(label, {})
                 pid = job_info.get("pid")
@@ -155,6 +205,7 @@ def get_startup_items(scan_dirs=None):
                 if pid is not None:
                     active_pids.add(pid)
 
+                idx = len(raw_items)
                 raw_items.append({
                     "label": label,
                     "plist_path": plist_path,
@@ -170,8 +221,36 @@ def get_startup_items(scan_dirs=None):
                     "pid": pid,
                     "status_code": status_code,
                 })
+                if needs_codesign:
+                    miss_item_indices.append(idx)
             except Exception:
                 pass
+
+    # Resolve cache-miss codesign checks (deduplicated, concurrently when max_workers > 1)
+    if miss_exec_stats:
+        unique_execs = list(miss_exec_stats.keys())
+        if max_workers and max_workers > 1 and len(unique_execs) > 1:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_execs))) as pool:
+                resolved_devs = dict(zip(unique_execs, pool.map(get_app_developer, unique_execs)))
+        else:
+            resolved_devs = {p: get_app_developer(p) for p in unique_execs}
+
+        for exec_path, (mtime_ns, size) in miss_exec_stats.items():
+            if cache_enabled and mtime_ns is not None and size is not None:
+                set_cached_signature(
+                    dirty_sigs_cache,
+                    exec_path,
+                    mtime_ns,
+                    size,
+                    resolved_devs[exec_path],
+                )
+
+        for idx in miss_item_indices:
+            exec_path = raw_items[idx]["executable"]
+            raw_items[idx]["developer"] = resolved_devs[exec_path]
+
+    if cache_enabled and dirty_sigs_cache["signatures"]:
+        save_metadata_cache({"signatures": dirty_sigs_cache["signatures"]}, home_dir=home_dir)
 
     # Second pass: query live CPU and Memory metrics for active PIDs
     process_metrics = get_running_process_metrics(active_pids)

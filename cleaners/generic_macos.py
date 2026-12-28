@@ -4,8 +4,10 @@ cleaners/generic_macos.py
 Strictly read-only macOS-specific cleanup inspectors, recipe enrichment, and
 structured preview summaries.
 
-NEVER mutates the filesystem, NEVER deletes files, and NEVER executes
-subprocesses.
+NEVER mutates the filesystem and NEVER deletes files. When precomputed directory
+sizes are not provided to `inspect_orphaned_app_support`, it may invoke a single
+read-only `du` batch-sizing fallback via `System_Inspector.cache.batch_dir_sizes_du`
+(falling back cleanly to Python `measure_directory_bytes`).
 """
 
 import datetime
@@ -24,10 +26,11 @@ from Analysis.policy import (
     DEFAULT_POLICY,
     PROTECTED_HOME_SUBDIRS,
     PolicyConfig,
+    check_path_protection,
     is_in_application_support,
 )
 from Analysis.recipes import get_recipe, match_recipe_for_candidate
-from cleaners.base import measure_directory_bytes
+from cleaners.base import lookup_precomputed_size, measure_directory_bytes
 from models.cleanup_candidate import CleanupCandidate
 
 _SYSTEM_APP_SUPPORT_EXCLUSIONS: FrozenSet[str] = frozenset({
@@ -43,6 +46,62 @@ _SYSTEM_APP_SUPPORT_EXCLUSIONS: FrozenSet[str] = frozenset({
 })
 
 _DEVICE_BACKUP_RECIPE_ID = "macos_device_backups"
+_DU_SMALL_FALLBACK_BYTES = 64 * 1024
+
+
+def _normalize_precomputed_map(
+    precomputed_sizes: Optional[Dict[str, int]],
+) -> Dict[str, int]:
+    if not isinstance(precomputed_sizes, dict) or not precomputed_sizes:
+        return {}
+    normalized: Dict[str, int] = {}
+    for raw_path, raw_size in precomputed_sizes.items():
+        if (
+            isinstance(raw_path, str)
+            and raw_path.strip()
+            and "\x00" not in raw_path
+            and isinstance(raw_size, int)
+            and not isinstance(raw_size, bool)
+            and raw_size >= 0
+        ):
+            normalized[raw_path] = raw_size
+            normalized[os.path.normpath(raw_path)] = raw_size
+    return normalized
+
+
+def _has_entries_under(
+    size_map: Dict[str, int],
+    root_logical: str,
+    root_resolved: str,
+) -> bool:
+    if not size_map:
+        return False
+    norm_logical = os.path.normpath(root_logical)
+    norm_resolved = os.path.normpath(root_resolved)
+    if norm_logical in size_map or norm_resolved in size_map:
+        return True
+    roots_lower = {
+        norm_logical.rstrip("/").lower(),
+        norm_resolved.rstrip("/").lower(),
+    }
+    prefixes = {root + "/" for root in roots_lower}
+    for key in size_map:
+        key_lower = os.path.normpath(key).rstrip("/").lower()
+        if key_lower in roots_lower or any(key_lower.startswith(prefix) for prefix in prefixes):
+            return True
+    return False
+
+
+def _load_app_support_batch_sizes(app_support_root: str) -> Dict[str, int]:
+    try:
+        from System_Inspector.cache import batch_dir_sizes_du
+    except Exception:
+        return {}
+    try:
+        raw = batch_dir_sizes_du(app_support_root)
+    except Exception:
+        return {}
+    return _normalize_precomputed_map(raw)
 
 
 def _resolve_home(home_dir: Optional[str]) -> Tuple[str, str]:
@@ -318,6 +377,7 @@ def inspect_orphaned_app_support(
     home_dir: Optional[str] = None,
     policy: PolicyConfig = DEFAULT_POLICY,
     now: Optional[datetime.datetime] = None,
+    precomputed_sizes: Optional[Dict[str, int]] = None,
 ) -> List[CleanupCandidate]:
     """
     Inspect top-level ~/Library/Application Support directories strictly
@@ -332,6 +392,12 @@ def inspect_orphaned_app_support(
         return []
     if not _is_within_home(app_support_root, home_resolved):
         return []
+
+    app_support_resolved = os.path.join(home_resolved, "Library", "Application Support")
+    normalized_precomputed = _normalize_precomputed_map(precomputed_sizes)
+    batch_sizes: Dict[str, int] = {}
+    if not _has_entries_under(normalized_precomputed, app_support_root, app_support_resolved):
+        batch_sizes = _load_app_support_batch_sizes(app_support_root)
 
     safe_snapshot = snapshot if isinstance(snapshot, dict) else {}
     ownership_index = build_ownership_index(safe_snapshot, now=now)
@@ -363,16 +429,28 @@ def inspect_orphaned_app_support(
         if _is_owned_directory(name, ownership_index):
             continue
 
-        size_bytes = measure_directory_bytes(entry.path)
+        entry_stat = _safe_lstat_dir(entry.path)
+        if entry_stat is None:
+            continue
+
+        # Enforce path protection and lstat checks before ever trusting precomputed sizes
+        is_protected, _ = check_path_protection(entry.path, home_dir=home_logical)
+        size_bytes: Optional[int] = None
+        if not is_protected:
+            size_bytes = lookup_precomputed_size(entry.path, normalized_precomputed)
+            if size_bytes is None and batch_sizes:
+                du_bytes = lookup_precomputed_size(entry.path, batch_sizes)
+                # Guard against APFS block-granularity / sparse-file discrepancies on small du values
+                if du_bytes is not None and du_bytes > _DU_SMALL_FALLBACK_BYTES:
+                    size_bytes = du_bytes
+
+        if size_bytes is None:
+            size_bytes = measure_directory_bytes(entry.path)
+
         if size_bytes < policy.cache_min_meaningful_bytes:
             continue
 
-        age_days: Optional[int] = None
-        try:
-            entry_stat = entry.stat(follow_symlinks=False)
-            age_days = _age_days_from_mtime(entry_stat.st_mtime, now=now)
-        except OSError:
-            age_days = None
+        age_days: Optional[int] = _age_days_from_mtime(entry_stat.st_mtime, now=now)
 
         candidate = classify_application_support(
             {

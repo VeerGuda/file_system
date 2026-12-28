@@ -265,6 +265,35 @@ def parse_human_size(text: str) -> Optional[int]:
     return int(round(scaled))
 
 
+def lookup_precomputed_size(
+    path: str,
+    precomputed_sizes: Optional[Dict[str, int]],
+) -> Optional[int]:
+    """
+    Look up a non-negative precomputed byte size for `path`, checking the raw,
+    normalized, and resolved paths. Callers must enforce path protection and
+    symlink/lstat checks before trusting a returned size.
+    """
+    if not isinstance(precomputed_sizes, dict) or not precomputed_sizes:
+        return None
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        return None
+
+    candidates = [path, os.path.normpath(path)]
+    try:
+        resolved = os.path.normpath(os.path.realpath(path))
+        if resolved not in candidates:
+            candidates.append(resolved)
+    except OSError:
+        pass
+
+    for key in candidates:
+        val = precomputed_sizes.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return None
+
+
 def measure_directory_bytes(path: str) -> int:
     """
     Compute the logical byte size of a file or directory strictly read-only

@@ -1,6 +1,25 @@
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import inspect
 import os
 import subprocess
-import datetime
+
+
+def _accepts_kwarg(func, kwarg_name):
+    """Return True if func accepts kwarg_name (safe for 0-arg test stubs)."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def get_physical_size(path):
@@ -49,17 +68,41 @@ def get_dir_size_fast_du(path):
     return get_physical_size(path)
 
 
-def scan_user_caches(min_mb=5):
+def scan_user_caches(min_mb=5, size_cache=None):
     """
     Scans ~/Library/Caches to identify space consumed by application cache folders.
     Returns a list of cache entries larger than min_mb.
     """
     caches_dir = os.path.expanduser("~/Library/Caches")
+    norm_caches_dir = os.path.normpath(caches_dir)
     cache_entries = []
     total_bytes = 0
 
     if not os.path.exists(caches_dir):
         return total_bytes, cache_entries
+
+    if size_cache is not None and (norm_caches_dir in size_cache or caches_dir in size_cache):
+        total_bytes = (
+            size_cache[norm_caches_dir]
+            if norm_caches_dir in size_cache
+            else size_cache[caches_dir]
+        )
+        seen_children = set()
+        for k, sz_bytes in list(size_cache.items()):
+            norm_k = os.path.normpath(k)
+            if norm_k == norm_caches_dir or norm_k in seen_children:
+                continue
+            if os.path.dirname(norm_k) == norm_caches_dir:
+                seen_children.add(norm_k)
+                sz_mb = sz_bytes / (1024 ** 2)
+                if sz_mb >= min_mb:
+                    cache_entries.append({
+                        "name": os.path.basename(norm_k),
+                        "path": norm_k,
+                        "size_mb": round(sz_mb, 2),
+                        "size_bytes": sz_bytes
+                    })
+        return total_bytes, sorted(cache_entries, key=lambda x: x["size_mb"], reverse=True)
 
     try:
         # Measure top-level cache entries using du
@@ -71,23 +114,29 @@ def scan_user_caches(min_mb=5):
         )
         if res.stdout:
             for line in res.stdout.splitlines():
-                parts = line.strip().split("\t")
-                if len(parts) == 2:
-                    kb = int(parts[0])
-                    p = parts[1]
-                    if p == caches_dir:
-                        total_bytes = kb * 1024
-                        continue
+                if "\t" not in line:
+                    continue
+                kb_str, p = line.split("\t", 1)
+                kb = int(kb_str.strip())
+                sz_bytes = kb * 1024
+                norm_p = os.path.normpath(p)
 
-                    sz_mb = kb / 1024
-                    if sz_mb >= min_mb:
-                        name = os.path.basename(p)
-                        cache_entries.append({
-                            "name": name,
-                            "path": p,
-                            "size_mb": round(sz_mb, 2),
-                            "size_bytes": kb * 1024
-                        })
+                if size_cache is not None:
+                    size_cache[norm_p] = sz_bytes
+
+                if norm_p == norm_caches_dir:
+                    total_bytes = sz_bytes
+                    continue
+
+                sz_mb = kb / 1024
+                if sz_mb >= min_mb:
+                    name = os.path.basename(norm_p)
+                    cache_entries.append({
+                        "name": name,
+                        "path": p,
+                        "size_mb": round(sz_mb, 2),
+                        "size_bytes": sz_bytes
+                    })
     except Exception:
         pass
 
@@ -168,7 +217,7 @@ def scan_downloads_junk(days_old_threshold=30):
     }
 
 
-def scan_developer_caches():
+def scan_developer_caches(size_cache=None):
     """
     Scans common developer tooling caches: Xcode DerivedData, Homebrew,
     npm, yarn, pnpm, Python pip, uv, and Gradle.
@@ -192,7 +241,15 @@ def scan_developer_caches():
 
     for name, path in dev_targets:
         if os.path.exists(path):
-            sz = get_dir_size_fast_du(path)
+            norm_path = os.path.normpath(path)
+            if size_cache is not None and norm_path in size_cache:
+                sz = size_cache[norm_path]
+            elif size_cache is not None and path in size_cache:
+                sz = size_cache[path]
+            else:
+                sz = get_dir_size_fast_du(path)
+                if size_cache is not None:
+                    size_cache[norm_path] = sz
             if sz > 1024 * 1024:  # > 1 MB
                 sz_mb = sz / (1024 ** 2)
                 total_bytes += sz
@@ -321,24 +378,56 @@ def scan_large_files(min_mb=100, scan_dirs=None):
     return sorted(large_files, key=lambda x: x["size_mb"], reverse=True)
 
 
-def get_file_cleanup_snapshot():
+def get_file_cleanup_snapshot(mode="deep", size_cache=None, max_workers=1):
     """
     Collects a full storage hygiene snapshot across all categories:
     Caches, Downloads, Developer Tools, Logs, Trash, and Large Files.
     """
-    cache_bytes, cache_entries = scan_user_caches()
-    downloads_data = scan_downloads_junk()
-    dev_bytes, dev_entries = scan_developer_caches()
-    log_bytes, log_entries = scan_system_logs()
-    trash_bytes, trash_entries = scan_trash()
-    large_files = scan_large_files()
+    shared_sizes = size_cache if size_cache is not None else {}
+    home = os.path.expanduser("~")
+    large_scan_dirs = [os.path.join(home, "Downloads")] if mode == "quick" else None
+
+    def _run_caches_then_dev():
+        if _accepts_kwarg(scan_user_caches, "size_cache"):
+            c_bytes, c_entries = scan_user_caches(size_cache=shared_sizes)
+        else:
+            c_bytes, c_entries = scan_user_caches()
+
+        if _accepts_kwarg(scan_developer_caches, "size_cache"):
+            d_bytes, d_entries = scan_developer_caches(size_cache=shared_sizes)
+        else:
+            d_bytes, d_entries = scan_developer_caches()
+        return c_bytes, c_entries, d_bytes, d_entries
+
+    def _run_large_files():
+        if large_scan_dirs is not None:
+            return scan_large_files(scan_dirs=large_scan_dirs)
+        return scan_large_files()
+
+    if max_workers and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, 5)) as pool:
+            f_caches = pool.submit(_run_caches_then_dev)
+            f_downloads = pool.submit(scan_downloads_junk)
+            f_logs = pool.submit(scan_system_logs)
+            f_trash = pool.submit(scan_trash)
+            f_large = pool.submit(_run_large_files)
+
+            cache_bytes, cache_entries, dev_bytes, dev_entries = f_caches.result()
+            downloads_data = f_downloads.result()
+            log_bytes, log_entries = f_logs.result()
+            trash_bytes, trash_entries = f_trash.result()
+            large_files = f_large.result()
+    else:
+        cache_bytes, cache_entries, dev_bytes, dev_entries = _run_caches_then_dev()
+        downloads_data = scan_downloads_junk()
+        log_bytes, log_entries = scan_system_logs()
+        trash_bytes, trash_entries = scan_trash()
+        large_files = _run_large_files()
 
     installer_bytes = sum(i["size_bytes"] for i in downloads_data["installers"])
-    archive_bytes = sum(a["size_bytes"] for a in downloads_data["archives"])
 
     # Safe cleanable space: Trash + Leftover installers + Developer caches + Logs
     safe_cleanable_bytes = trash_bytes + installer_bytes + dev_bytes + log_bytes
-    total_junk_bytes = safe_cleanable_bytes + cache_bytes
 
     return {
         "summary": {

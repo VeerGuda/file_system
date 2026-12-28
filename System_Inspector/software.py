@@ -1,8 +1,56 @@
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import inspect
 import os
 import plistlib
-import subprocess
-import datetime
 import struct
+import subprocess
+
+try:
+    from System_Inspector.cache import (
+        batch_dir_sizes_du,
+        get_cached_app_metadata,
+        load_metadata_cache,
+        save_metadata_cache,
+        set_cached_app_metadata,
+    )
+except ImportError:
+    from cache import (
+        batch_dir_sizes_du,
+        get_cached_app_metadata,
+        load_metadata_cache,
+        save_metadata_cache,
+        set_cached_app_metadata,
+    )
+
+
+def _accepts_kwarg(func, kwarg_name):
+    """Return True if func accepts kwarg_name (safe for 0-arg test stubs)."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _lookup_cached_size(size_cache, path):
+    """Look up path in size_cache using normalized or raw key."""
+    if size_cache is None:
+        return None
+    norm_p = os.path.normpath(path)
+    if norm_p in size_cache:
+        return size_cache[norm_p]
+    if path in size_cache:
+        return size_cache[path]
+    return None
 
 
 def get_physical_size(path):
@@ -103,12 +151,12 @@ def get_app_type(path):
     return "other"
 
 
-def index_library_directories():
+def index_library_directories(home_dir=None):
     """
     Indexes top-level directories in user Library locations to speed up
     associated data matching without redundant directory traversals.
     """
-    home = os.path.expanduser("~")
+    home = os.path.expanduser("~") if home_dir is None else os.path.expanduser(home_dir)
     roots = [
         os.path.join(home, "Library", "Application Support"),
         os.path.join(home, "Library", "Caches"),
@@ -129,7 +177,14 @@ def index_library_directories():
     return entries
 
 
-def find_associated_data(name, bundle_id, developer, indexed_lib_entries):
+def find_associated_data(
+    name,
+    bundle_id,
+    developer,
+    indexed_lib_entries,
+    size_cache=None,
+    allow_disk_fallback=True,
+):
     """
     Finds associated Application Support, Cache, Container, and Log directories
     belonging to an application and calculates their total disk usage.
@@ -159,7 +214,13 @@ def find_associated_data(name, bundle_id, developer, indexed_lib_entries):
     total_bytes = 0
     detailed_paths = []
     for p in set(matched_paths):
-        sz = get_physical_size(p)
+        sz = _lookup_cached_size(size_cache, p)
+        if sz is None:
+            if not allow_disk_fallback:
+                continue
+            sz = get_physical_size(p)
+            if size_cache is not None:
+                size_cache[os.path.normpath(p)] = sz
         if sz > 0:
             total_bytes += sz
             detailed_paths.append({"path": p, "size_mb": round(sz / (1024 ** 2), 2)})
@@ -201,7 +262,14 @@ def get_last_used_dates(app_paths):
     return last_used_map
 
 
-def get_installed_software(scan_dirs=None):
+def get_installed_software(
+    scan_dirs=None,
+    size_cache=None,
+    use_cache=False,
+    max_workers=1,
+    mode="deep",
+    home_dir=None,
+):
     """
     Scans the system for installed applications and collects comprehensive metadata:
     - App bundle size & associated Library/Cache data size
@@ -209,13 +277,23 @@ def get_installed_software(scan_dirs=None):
     - Last used activity & last modified dates
     - Code signing developer authority & application category
     """
+    scan_dirs_was_none = scan_dirs is None
+    home = os.path.expanduser("~") if home_dir is None else os.path.expanduser(home_dir)
+
     if scan_dirs is None:
         scan_dirs = [
             "/Applications",
-            os.path.expanduser("~/Applications"),
+            os.path.join(home, "Applications"),
             "/System/Applications",
             "/System/Applications/Utilities"
         ]
+
+    shared_sizes = size_cache if size_cache is not None else {}
+
+    # Avoid touching the real user's ~/.file_cleanup when custom scan_dirs are passed without home_dir
+    cache_enabled = bool(use_cache) and (scan_dirs_was_none or home_dir is not None)
+    metadata_cache = load_metadata_cache(home_dir=home_dir) if cache_enabled else None
+    dirty_apps_cache = {"apps": {}}
 
     software_list = []
     seen_paths = set()
@@ -223,7 +301,42 @@ def get_installed_software(scan_dirs=None):
     preliminary_apps = []
 
     # Index library entries once for rapid associated data matching
-    indexed_lib = index_library_directories()
+    if home_dir is not None and _accepts_kwarg(index_library_directories, "home_dir"):
+        indexed_lib = index_library_directories(home_dir=home_dir)
+    else:
+        indexed_lib = index_library_directories()
+
+    # Batch-measure user Library roots once per root (skipping any root already in shared_sizes)
+    if mode != "quick" and indexed_lib:
+        user_lib_roots = [
+            os.path.join(home, "Library", "Application Support"),
+            os.path.join(home, "Library", "Caches"),
+            os.path.join(home, "Library", "Containers"),
+            os.path.join(home, "Library", "Logs"),
+            os.path.join(home, "Library", "Saved Application State"),
+        ]
+        indexed_parents = {
+            os.path.normpath(os.path.dirname(epath))
+            for _, epath in indexed_lib
+        }
+        roots_to_measure = [
+            root for root in user_lib_roots
+            if os.path.normpath(root) in indexed_parents
+            and os.path.normpath(root) not in shared_sizes
+            and os.path.isdir(root)
+        ]
+        if roots_to_measure:
+            if max_workers and max_workers > 1 and len(roots_to_measure) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(roots_to_measure))) as pool:
+                    for root_sizes in pool.map(batch_dir_sizes_du, roots_to_measure):
+                        shared_sizes.update(root_sizes)
+            else:
+                for root in roots_to_measure:
+                    shared_sizes.update(batch_dir_sizes_du(root))
+
+    queried_scan_dirs = set()
+    pending_records = []
+    codesign_miss_indices = []
 
     for base_dir in scan_dirs:
         if not os.path.exists(base_dir):
@@ -233,6 +346,8 @@ def get_installed_software(scan_dirs=None):
             entries = os.listdir(base_dir)
         except (PermissionError, OSError):
             continue
+
+        norm_base = os.path.normpath(base_dir)
 
         for item in entries:
             if not item.endswith(".app"):
@@ -244,6 +359,45 @@ def get_installed_software(scan_dirs=None):
             seen_paths.add(app_path)
 
             plist_path = os.path.join(app_path, "Contents", "Info.plist")
+
+            try:
+                app_st = os.stat(app_path)
+                mtime_ns = app_st.st_mtime_ns
+                last_modified = datetime.datetime.fromtimestamp(app_st.st_mtime).strftime("%Y-%m-%d")
+            except OSError:
+                mtime_ns = None
+                last_modified = "Unknown"
+
+            try:
+                plist_mtime_ns = os.stat(plist_path).st_mtime_ns
+            except OSError:
+                plist_mtime_ns = None
+
+            cached = (
+                get_cached_app_metadata(metadata_cache, app_path, mtime_ns, plist_mtime_ns)
+                if cache_enabled
+                else None
+            )
+
+            if cached is not None:
+                app_size_bytes = cached["app_size_bytes"]
+                if isinstance(app_size_bytes, int):
+                    shared_sizes.setdefault(os.path.normpath(app_path), app_size_bytes)
+
+                pending_records.append({
+                    "app_path": app_path,
+                    "name": cached["name"],
+                    "version": cached["version"],
+                    "bundle_id": cached["bundle_id"],
+                    "min_os": cached["min_os"],
+                    "arch": cached["architecture"],
+                    "dev": cached["developer"],
+                    "app_size_bytes": app_size_bytes,
+                    "last_modified": last_modified,
+                    "mtime_ns": mtime_ns,
+                    "plist_mtime_ns": plist_mtime_ns,
+                })
+                continue
 
             name = item[:-4]
             version = "Unknown"
@@ -271,43 +425,108 @@ def get_installed_software(scan_dirs=None):
                 except Exception:
                     pass
 
-            app_size_bytes = get_physical_size(app_path)
-            app_size_mb = app_size_bytes / (1024 ** 2)
-            dev = get_app_developer(app_path)
-            app_type = get_app_type(app_path)
+            app_size_bytes = _lookup_cached_size(shared_sizes, app_path)
+            if app_size_bytes is None and norm_base not in queried_scan_dirs and norm_base not in shared_sizes:
+                queried_scan_dirs.add(norm_base)
+                shared_sizes.update(batch_dir_sizes_du(base_dir))
+                app_size_bytes = _lookup_cached_size(shared_sizes, app_path)
+            if app_size_bytes is None:
+                app_size_bytes = get_physical_size(app_path)
+                shared_sizes[os.path.normpath(app_path)] = app_size_bytes
+
             arch = get_binary_arch(app_path, executable_name)
 
-            try:
-                mtime = os.path.getmtime(app_path)
-                last_modified = datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-            except Exception:
-                last_modified = "Unknown"
-
-            # Associated data calculation
-            data_bytes, associated_paths = find_associated_data(
-                str(name), str(bundle_id), dev, indexed_lib
-            )
-            data_size_mb = data_bytes / (1024 ** 2)
-            total_size_mb = app_size_mb + data_size_mb
-
-            app_data = {
-                "name": str(name),
-                "version": str(version),
-                "bundle_id": str(bundle_id),
-                "path": app_path,
-                "app_size_mb": round(app_size_mb, 2),
-                "data_size_mb": round(data_size_mb, 2),
-                "total_size_mb": round(total_size_mb, 2),
-                "architecture": arch,
-                "type": app_type,
-                "developer": dev,
+            idx = len(pending_records)
+            pending_records.append({
+                "app_path": app_path,
+                "name": name,
+                "version": version,
+                "bundle_id": bundle_id,
+                "min_os": min_os,
+                "arch": arch,
+                "dev": None,
+                "app_size_bytes": app_size_bytes,
                 "last_modified": last_modified,
-                "min_os": str(min_os),
-                "associated_paths": associated_paths
-            }
+                "mtime_ns": mtime_ns,
+                "plist_mtime_ns": plist_mtime_ns,
+            })
+            codesign_miss_indices.append(idx)
 
-            preliminary_apps.append(app_data)
-            app_paths_for_batch.append(app_path)
+    # Resolve codesign developer authority on cache misses (concurrently when max_workers > 1)
+    if codesign_miss_indices:
+        miss_paths = [pending_records[idx]["app_path"] for idx in codesign_miss_indices]
+        if max_workers and max_workers > 1 and len(miss_paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(miss_paths))) as pool:
+                resolved_devs = list(pool.map(get_app_developer, miss_paths))
+        else:
+            resolved_devs = [get_app_developer(p) for p in miss_paths]
+
+        for idx, dev in zip(codesign_miss_indices, resolved_devs):
+            rec = pending_records[idx]
+            rec["dev"] = dev
+            if cache_enabled and rec["mtime_ns"] is not None:
+                set_cached_app_metadata(
+                    dirty_apps_cache,
+                    rec["app_path"],
+                    rec["mtime_ns"],
+                    rec["plist_mtime_ns"],
+                    {
+                        "name": str(rec["name"]),
+                        "version": str(rec["version"]),
+                        "bundle_id": str(rec["bundle_id"]),
+                        "min_os": str(rec["min_os"]),
+                        "architecture": rec["arch"],
+                        "developer": dev,
+                        "app_size_bytes": rec["app_size_bytes"],
+                    },
+                )
+
+    if cache_enabled and dirty_apps_cache["apps"]:
+        save_metadata_cache({"apps": dirty_apps_cache["apps"]}, home_dir=home_dir)
+
+    allow_disk_fallback = mode != "quick"
+    for rec in pending_records:
+        app_path = rec["app_path"]
+        name = rec["name"]
+        version = rec["version"]
+        bundle_id = rec["bundle_id"]
+        min_os = rec["min_os"]
+        arch = rec["arch"]
+        dev = rec["dev"]
+        app_size_bytes = rec["app_size_bytes"]
+        app_size_mb = app_size_bytes / (1024 ** 2)
+        app_type = get_app_type(app_path)
+
+        data_bytes, associated_paths = find_associated_data(
+            str(name),
+            str(bundle_id),
+            dev,
+            indexed_lib,
+            size_cache=shared_sizes,
+            allow_disk_fallback=allow_disk_fallback,
+        )
+        data_size_mb = data_bytes / (1024 ** 2)
+        total_size_mb = app_size_mb + data_size_mb
+
+        app_data = {
+            "name": str(name),
+            "version": str(version),
+            "bundle_id": str(bundle_id),
+            "path": app_path,
+            "app_size_bytes": app_size_bytes,
+            "app_size_mb": round(app_size_mb, 2),
+            "data_size_mb": round(data_size_mb, 2),
+            "total_size_mb": round(total_size_mb, 2),
+            "architecture": arch,
+            "type": app_type,
+            "developer": dev,
+            "last_modified": rec["last_modified"],
+            "min_os": str(min_os),
+            "associated_paths": associated_paths
+        }
+
+        preliminary_apps.append(app_data)
+        app_paths_for_batch.append(app_path)
 
     # Batch query last used dates via Spotlight metadata
     last_used_map = get_last_used_dates(app_paths_for_batch)

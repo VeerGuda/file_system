@@ -9,12 +9,13 @@ and NEVER mutates the filesystem.
 
 import os
 import stat
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 from Analysis.policy import check_path_protection
 from Analysis.recipes import get_recipe
 from cleaners.base import (
     CommandOutput,
+    lookup_precomputed_size,
     measure_directory_bytes,
     run_readonly_probe,
 )
@@ -154,6 +155,7 @@ def inspect_npm(
     home_dir: Optional[str] = None,
     probe_runner: Callable[[str, Sequence[str]], CommandOutput] = run_readonly_probe,
     min_report_bytes: int = DEFAULT_MIN_REPORT_BYTES,
+    precomputed_sizes: Optional[Dict[str, int]] = None,
 ) -> List[CleanupCandidate]:
     """
     Inspect npm's package cache in a strictly read-only manner.
@@ -200,7 +202,11 @@ def inspect_npm(
     if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(target_stat.st_mode):
         return []
 
-    size_bytes = measure_directory_bytes(cache_path)
+    precomputed = lookup_precomputed_size(cache_path, precomputed_sizes)
+    if precomputed is not None:
+        size_bytes = precomputed
+    else:
+        size_bytes = measure_directory_bytes(cache_path)
     if size_bytes < min_report_bytes:
         return []
 

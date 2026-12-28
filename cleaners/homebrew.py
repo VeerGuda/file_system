@@ -9,12 +9,14 @@ NEVER executes destructive Homebrew commands (such as `brew cleanup` without
 
 import os
 import re
+import stat
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from Analysis.policy import check_path_protection
 from Analysis.recipes import get_recipe
 from cleaners.base import (
     CommandOutput,
+    lookup_precomputed_size,
     measure_directory_bytes,
     parse_human_size,
     run_readonly_probe,
@@ -258,6 +260,7 @@ def _estimate_reclaim_bytes(
 def inspect_homebrew(
     home_dir: Optional[str] = None,
     probe_runner: ProbeRunner = run_readonly_probe,
+    precomputed_sizes: Optional[Dict[str, int]] = None,
 ) -> List[CleanupCandidate]:
     """
     Inspect Homebrew cache reclaimability strictly read-only.
@@ -307,7 +310,23 @@ def inspect_homebrew(
         return [blocked]
 
     measure_path = _expand_user_for_measure(cache_path, home_dir)
-    total_cache_bytes = measure_directory_bytes(measure_path)
+    total_cache_bytes = 0
+    try:
+        target_stat = os.lstat(measure_path)
+    except OSError:
+        target_stat = None
+
+    if target_stat is not None and not stat.S_ISLNK(target_stat.st_mode):
+        if stat.S_ISDIR(target_stat.st_mode):
+            precomputed = lookup_precomputed_size(measure_path, precomputed_sizes)
+            if precomputed is None and cache_path != measure_path:
+                precomputed = lookup_precomputed_size(cache_path, precomputed_sizes)
+            if precomputed is not None:
+                total_cache_bytes = precomputed
+            else:
+                total_cache_bytes = measure_directory_bytes(measure_path)
+        else:
+            total_cache_bytes = measure_directory_bytes(measure_path)
 
     dry_run_probe = probe_runner("brew", ("cleanup", "--dry-run"))
     if _probe_failed(dry_run_probe):

@@ -13,6 +13,7 @@ before execution, and logged to action history.
 """
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -317,6 +318,28 @@ def _emit_progress(stream: Optional[Any], message: str) -> None:
         stream.flush()
 
 
+def _call_with_supported_kwargs(func: Callable[..., Any], **candidate_kwargs: Any) -> Any:
+    """Invoke func passing only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(func)
+    except (ValueError, TypeError):
+        return func()
+
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return func(**candidate_kwargs)
+
+    accepted = {
+        name: value
+        for name, value in candidate_kwargs.items()
+        if (param := sig.parameters.get(name)) is not None
+        and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return func(**accepted)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser (read-only by default; opt-in execution & undo)."""
     parser = argparse.ArgumentParser(
@@ -409,6 +432,37 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip read-only vendor CLI probes (brew, npm, pip, docker) for faster/offline scans",
     )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help=(
+            "Fast scan mode: uses cached app metadata, high-value caches/Downloads/Trash, "
+            "and vendor probes; skips broad large-file walks and deep associated-data walks"
+        ),
+    )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help=(
+            "Full deep scan mode (default): full software inventory, associated data, "
+            "broad large-file scan, orphaned Application Support, and all vendor inspectors"
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        metavar="N",
+        type=int,
+        default=4,
+        help=(
+            "Bounded worker count for read-only parallel collection/probes "
+            "(integer >= 1, default: 4; use 1 for single-threaded)"
+        ),
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable selective app metadata caching for a fresh uncached scan",
+    )
     return parser
 
 
@@ -421,17 +475,36 @@ def run_diagnostics(
     home_dir: Optional[str] = None,
     policy: PolicyConfig = DEFAULT_POLICY,
     progress_stream: Optional[Any] = None,
+    mode: str = "deep",
+    max_workers: int = 4,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute the strictly read-only diagnostic, cleanup intelligence, and optional
     dry-run action preview pipeline. Never mutates files or runs cleanup commands.
     """
+    if mode not in ("quick", "deep"):
+        raise ValueError(f"Invalid scan mode: {mode!r}. Expected 'quick' or 'deep'.")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be an integer >= 1")
+
     if snapshot is None:
         _emit_progress(
             progress_stream,
-            "[1/4] Collecting system telemetry, processes, software, startup, and storage...",
+            f"[1/4] Collecting system telemetry, processes, software, startup, and storage ({mode} scan)...",
         )
-        snapshot = build_snapshot()
+
+        def _on_snapshot_stage(stage_label: str) -> None:
+            _emit_progress(progress_stream, f"    ✓ {stage_label}")
+
+        snapshot = _call_with_supported_kwargs(
+            build_snapshot,
+            mode=mode,
+            use_cache=use_cache,
+            max_workers=max_workers,
+            home_dir=home_dir,
+            progress_callback=_on_snapshot_stage,
+        )
     else:
         _emit_progress(progress_stream, "[1/4] Using provided system snapshot...")
 
@@ -452,6 +525,8 @@ def run_diagnostics(
         policy=policy,
         include_vendor_probes=include_vendor_probes,
         include_local_inspections=include_local_inspections,
+        max_workers=max_workers,
+        mode=mode,
     )
 
     stage4_msg = (
@@ -476,6 +551,7 @@ def run_diagnostics(
             dry_run_results.append(result)
 
     return {
+        "scan_mode": mode,
         "snapshot": snapshot,
         "perf_findings": perf_findings,
         "cleanup_findings": cleanup_findings,
@@ -527,6 +603,7 @@ def build_json_report(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "timestamp": snapshot.get("timestamp"),
+        "scan_mode": diagnostics.get("scan_mode", "deep"),
         "system_vitals": snapshot.get("system"),
         "recommendations": {
             "total_count": len(all_recommendations),
@@ -828,6 +905,9 @@ def handle_execute_command(
     home_dir: Optional[str] = None,
     history_path: Optional[str] = None,
     input_fn: Callable[[str], str] = input,
+    mode: str = "deep",
+    max_workers: int = 4,
+    use_cache: bool = True,
 ) -> int:
     """
     Explicitly opt in to execute ONE planned safe action matching `action_id`
@@ -850,6 +930,9 @@ def handle_execute_command(
         dry_run=True,
         home_dir=home_dir,
         progress_stream=progress_stream,
+        mode=mode,
+        max_workers=max_workers,
+        use_cache=use_cache,
     )
 
     matched_entry: Optional[Tuple[ProposedAction, ValidationResult, ActionResult]] = None
@@ -1377,6 +1460,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_undo_last = bool(args.undo_last)
     has_history = bool(args.history)
 
+    # Refuse conflicting scan mode or invalid worker flags cleanly.
+    if args.quick and args.deep:
+        _emit_cli_error(
+            "Cannot combine --quick and --deep.",
+            as_json=args.json,
+        )
+        return 1
+    if args.workers < 1:
+        _emit_cli_error(
+            "--workers must be an integer >= 1.",
+            as_json=args.json,
+        )
+        return 1
+
+    scan_mode = "quick" if args.quick else "deep"
+    max_workers = args.workers
+    use_cache = not args.no_cache
+
     # Refuse conflicting primary action modes cleanly.
     if has_execute and (has_undo or has_undo_last):
         _emit_cli_error(
@@ -1426,6 +1527,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             assume_yes=args.yes,
             as_json=args.json,
             include_vendor_probes=not args.no_vendor_probes,
+            mode=scan_mode,
+            max_workers=max_workers,
+            use_cache=use_cache,
         )
 
     # Emit stage progress to stderr so stdout remains clean for terminal or --json output.
@@ -1438,10 +1542,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_vendor_probes=not args.no_vendor_probes,
             dry_run=True,
             progress_stream=progress_stream,
+            mode=scan_mode,
+            max_workers=max_workers,
+            use_cache=use_cache,
         )
         if args.json or args.output:
             actions_payload = {
                 "timestamp": diagnostics["snapshot"].get("timestamp"),
+                "scan_mode": scan_mode,
                 "planned_actions": [
                     a.to_dict() if hasattr(a, "to_dict") else a
                     for a in diagnostics["planned_actions"]
@@ -1473,12 +1581,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         return 0
 
-    _emit_progress(progress_stream, "Running comprehensive read-only system diagnostics scan...")
+    _emit_progress(
+        progress_stream,
+        f"Running comprehensive read-only system diagnostics scan ({scan_mode} mode)...",
+    )
 
     diagnostics = run_diagnostics(
         include_vendor_probes=not args.no_vendor_probes,
         dry_run=(args.dry_run or args.actions),
         progress_stream=progress_stream,
+        mode=scan_mode,
+        max_workers=max_workers,
+        use_cache=use_cache,
     )
 
     if args.json or args.output:

@@ -6,15 +6,21 @@ Collects data once across all 5 system collectors and cross-references
 processes, software, and startup entries into an integrated machine state.
 """
 
-import os
-import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
+import inspect
+import json
+import os
+from typing import Any, Callable, Dict, Optional
 
 from System_Inspector.system_stats import get_system_stats
 from System_Inspector.processes import get_processes, group_by_application
 from System_Inspector.startup import get_startup_items
 from System_Inspector.software import get_installed_software
 from System_Inspector.files import get_file_cleanup_snapshot
+
+_ORIG_GET_INSTALLED_SOFTWARE = get_installed_software
+_ORIG_GET_FILE_CLEANUP_SNAPSHOT = get_file_cleanup_snapshot
 
 
 def match_startup_to_processes(startup_entries, processes):
@@ -140,14 +146,25 @@ def build_application_inventory(installed_apps, grouped_running_apps, startup_en
         exec_path = sentry.get("executable") or ""
 
         matched = False
-        # Try matching by app name or executable path
-        for key, item in inventory.items():
-            app_name = item["name"].lower()
-            if (app_name in label.lower()) or (item["path"] and item["path"] in exec_path):
+        seen_item_ids = set()
+        # Deduplicate by object identity because installed apps may be indexed under two keys
+        for item in inventory.values():
+            item_id = id(item)
+            if item_id in seen_item_ids:
+                continue
+            seen_item_ids.add(item_id)
+
+            app_name = (item.get("name") or "").lower()
+            if (app_name and app_name in label.lower()) or (item["path"] and item["path"] in exec_path):
                 item["startup"] = True
-                item["startup_labels"].append(label)
+                if label not in item["startup_labels"]:
+                    item["startup_labels"].append(label)
                 if sentry.get("matching_pids"):
-                    item["matching_pids"].extend(sentry["matching_pids"])
+                    existing_pids = set(item["matching_pids"])
+                    for pid in sentry["matching_pids"]:
+                        if pid not in existing_pids:
+                            item["matching_pids"].append(pid)
+                            existing_pids.add(pid)
                 matched = True
 
         if not matched:
@@ -172,7 +189,7 @@ def build_application_inventory(installed_apps, grouped_running_apps, startup_en
                 "last_used": "Unknown",
                 "type": sentry.get("type", "daemon"),
                 "startup_labels": [label],
-                "matching_pids": sentry.get("matching_pids", [])
+                "matching_pids": list(dict.fromkeys(sentry.get("matching_pids", [])))
             }
 
     # Deduplicate objects
@@ -187,31 +204,237 @@ def build_application_inventory(installed_apps, grouped_running_apps, startup_en
     return unique_inventory
 
 
-def build_snapshot(scan_dirs=None):
+def _call_collector(func: Callable[..., Any], **candidate_kwargs: Any) -> Any:
+    """Invoke a collector passing only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(func)
+    except (ValueError, TypeError):
+        return func()
+
+    accepted = {}
+    for name, value in candidate_kwargs.items():
+        param = sig.parameters.get(name)
+        if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            accepted[name] = value
+    return func(**accepted)
+
+
+def _get_batch_dir_sizes_du() -> Optional[Callable[..., Any]]:
+    try:
+        from System_Inspector.cache import batch_dir_sizes_du
+        return batch_dir_sizes_du
+    except Exception:
+        return None
+
+
+def _is_valid_size_entry(raw_path: Any, raw_size: Any) -> bool:
+    return (
+        isinstance(raw_path, str)
+        and bool(raw_path)
+        and isinstance(raw_size, int)
+        and not isinstance(raw_size, bool)
+        and raw_size >= 0
+    )
+
+
+def _populate_batch_dir_sizes_result(
+    batch_fn: Callable[..., Any],
+    directory: str,
+) -> Dict[str, int]:
+    populated: Dict[str, int] = {}
+    if not directory or not os.path.isdir(directory):
+        return populated
+    try:
+        result = batch_fn(directory)
+    except Exception:
+        return populated
+
+    if isinstance(result, dict):
+        for raw_path, raw_size in result.items():
+            if _is_valid_size_entry(raw_path, raw_size):
+                populated[os.path.normpath(raw_path)] = raw_size
+    return populated
+
+
+def _harvest_files_dir_sizes(files_data: Any, dir_sizes: Dict[str, int]) -> None:
+    if not isinstance(files_data, dict):
+        return
+
+    existing_map = files_data.get("_dir_sizes")
+    if isinstance(existing_map, dict):
+        for raw_path, raw_size in existing_map.items():
+            if _is_valid_size_entry(raw_path, raw_size):
+                dir_sizes[os.path.normpath(raw_path)] = raw_size
+
+    for section in ("caches", "developer_caches"):
+        entries = files_data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_path = entry.get("path")
+            raw_size = entry.get("size_bytes")
+            if _is_valid_size_entry(raw_path, raw_size):
+                dir_sizes[os.path.normpath(raw_path)] = raw_size
+
+
+def _notify_progress(
+    progress_callback: Optional[Callable[[str], Any]],
+    stage_label: str,
+) -> None:
+    if progress_callback is not None:
+        progress_callback(stage_label)
+
+
+def build_snapshot(
+    scan_dirs=None,
+    mode="deep",
+    use_cache=True,
+    max_workers=4,
+    home_dir=None,
+    progress_callback=None,
+):
     """
-    Executes all 5 system collectors in one single pass and builds a unified machine snapshot.
-    Collects once -> reusable across all analytical modules.
+    Executes all 5 read-only system collectors and builds a unified machine snapshot.
+    Supports 'quick' and 'deep' modes, bounded concurrency when max_workers > 1,
+    shared directory-size caching across files/software, and stage progress callbacks.
     """
+    if mode not in ("quick", "deep"):
+        raise ValueError(f"Invalid snapshot mode: {mode!r}. Expected 'quick' or 'deep'.")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+        raise ValueError("max_workers must be an integer")
+
     timestamp = datetime.datetime.now().isoformat()
 
-    # 1. Hardware & System Vitals
-    system_data = get_system_stats()
+    dir_sizes: Dict[str, int] = {}
+    using_real_fs_collectors = (
+        get_file_cleanup_snapshot is _ORIG_GET_FILE_CLEANUP_SNAPSHOT
+        or get_installed_software is _ORIG_GET_INSTALLED_SOFTWARE
+    )
 
-    # 2. Processes
-    processes_data = get_processes()
+    if mode == "deep" and using_real_fs_collectors:
+        effective_home = (
+            os.path.expanduser(home_dir)
+            if home_dir is not None
+            else os.path.expanduser("~")
+        )
+        pre_roots = [
+            os.path.join(effective_home, "Library", "Application Support"),
+            os.path.join(effective_home, "Library", "Caches"),
+        ]
+        existing_roots = [root for root in pre_roots if os.path.isdir(root)]
+        batch_fn = _get_batch_dir_sizes_du() if existing_roots else None
+        if batch_fn is not None:
+            if max_workers > 1 and len(existing_roots) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(existing_roots))) as pool:
+                    for root_result in pool.map(
+                        lambda r: _populate_batch_dir_sizes_result(batch_fn, r),
+                        existing_roots,
+                    ):
+                        dir_sizes.update(root_result)
+            else:
+                for root in existing_roots:
+                    dir_sizes.update(_populate_batch_dir_sizes_result(batch_fn, root))
+
+    if max_workers > 1:
+        # Give concurrent collectors isolated copies of pre-populated dir_sizes to avoid dict races
+        files_dir_sizes = dict(dir_sizes)
+        software_dir_sizes = dict(dir_sizes)
+
+        tasks = {
+            "system_stats": lambda: _call_collector(get_system_stats),
+            "processes": lambda: _call_collector(get_processes),
+            "startup": lambda: _call_collector(
+                get_startup_items,
+                use_cache=use_cache,
+                max_workers=max_workers,
+                home_dir=home_dir,
+            ),
+            "files": lambda: _call_collector(
+                get_file_cleanup_snapshot,
+                mode=mode,
+                use_cache=use_cache,
+                home_dir=home_dir,
+                size_cache=files_dir_sizes,
+                max_workers=max_workers,
+            ),
+            "software": lambda: _call_collector(
+                get_installed_software,
+                scan_dirs=scan_dirs,
+                mode=mode,
+                use_cache=use_cache,
+                home_dir=home_dir,
+                size_cache=software_dir_sizes,
+                max_workers=max_workers,
+            ),
+        }
+
+        collected: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_stage = {
+                executor.submit(fn): stage for stage, fn in tasks.items()
+            }
+            for future in as_completed(future_to_stage):
+                stage = future_to_stage[future]
+                collected[stage] = future.result()
+                _notify_progress(progress_callback, stage)
+
+        system_data = collected["system_stats"]
+        processes_data = collected["processes"]
+        startup_data = collected["startup"]
+        files_data = collected["files"]
+        software_data = collected["software"]
+
+        dir_sizes.update(files_dir_sizes)
+        dir_sizes.update(software_dir_sizes)
+    else:
+        system_data = _call_collector(get_system_stats)
+        _notify_progress(progress_callback, "system_stats")
+
+        processes_data = _call_collector(get_processes)
+        _notify_progress(progress_callback, "processes")
+
+        startup_data = _call_collector(
+            get_startup_items,
+            use_cache=use_cache,
+            max_workers=max_workers,
+            home_dir=home_dir,
+        )
+        _notify_progress(progress_callback, "startup")
+
+        files_data = _call_collector(
+            get_file_cleanup_snapshot,
+            mode=mode,
+            use_cache=use_cache,
+            home_dir=home_dir,
+            size_cache=dir_sizes,
+            max_workers=max_workers,
+        )
+        _harvest_files_dir_sizes(files_data, dir_sizes)
+        _notify_progress(progress_callback, "files")
+
+        software_data = _call_collector(
+            get_installed_software,
+            scan_dirs=scan_dirs,
+            mode=mode,
+            use_cache=use_cache,
+            home_dir=home_dir,
+            size_cache=dir_sizes,
+            max_workers=max_workers,
+        )
+        _notify_progress(progress_callback, "software")
+
+    if isinstance(files_data, dict):
+        _harvest_files_dir_sizes(files_data, dir_sizes)
+        if dir_sizes and (using_real_fs_collectors or "_dir_sizes" in files_data):
+            files_data["_dir_sizes"] = dict(dir_sizes)
+
     grouped_apps = group_by_application(processes_data)
-
-    # 3. Startup & Persistence Services
-    startup_data = get_startup_items()
     match_startup_to_processes(startup_data, processes_data)
-
-    # 4. Installed Software Inventory
-    software_data = get_installed_software(scan_dirs=scan_dirs)
-
-    # 5. File & Storage Hygiene
-    files_data = get_file_cleanup_snapshot()
-
-    # 6. Cross-reference into unified application inventory
     app_inventory = build_application_inventory(software_data, grouped_apps, startup_data)
 
     snapshot = {
