@@ -27,10 +27,20 @@ if WORKSPACE_DIR not in sys.path:
 from Actions.executor import execute_action
 from Actions.history import get_history_path, get_record_by_id, load_history
 from Actions.models import ActionResult, ProposedAction, ValidationResult
-from Actions.planner import _build_preview_result, format_dry_run_preview, plan_actions
+from Actions.planner import (
+    _build_preview_result,
+    _compute_storage_effect,
+    _is_approximate_reclaim,
+    format_dry_run_preview,
+    plan_actions,
+)
 from Actions.undo import undo_action, undo_last_action
 from Actions.validator import validate_action
-from Analysis.cleanup import analyze_cleanup, analyze_cleanup_intelligence
+from Analysis.cleanup import (
+    REVERSIBLE_STAGED_ACTIONS,
+    analyze_cleanup,
+    analyze_cleanup_intelligence,
+)
 from Analysis.performance import analyze_performance
 from Analysis.policy import DEFAULT_POLICY, PolicyConfig
 from Analysis.recipes import get_recipe
@@ -622,7 +632,18 @@ def render_planned_actions(
         print(f"     Target:     {action.target}")
         reclaim_bytes = _get_int_field(action.metadata, "estimated_reclaim_bytes")
         if reclaim_bytes > 0:
-            print(f"     Reclaim:    ~{format_bytes(reclaim_bytes)}")
+            storage_effect = _compute_storage_effect(action.action_type, action.metadata)
+            if storage_effect == "staged_for_undo":
+                print(
+                    f"     Staged:     ~{format_bytes(reclaim_bytes)} "
+                    "(moves on same volume; retained for undo until finalized/emptied)"
+                )
+            elif storage_effect == "immediate_vendor_reclaim":
+                is_approx = _is_approximate_reclaim(action.action_type, metadata=action.metadata)
+                suffix = "(approximate vendor-native free)" if is_approx else "(vendor-native)"
+                print(f"     Reclaim:    ~{format_bytes(reclaim_bytes)} {suffix}")
+            else:
+                print(f"     Reclaim:    ~{format_bytes(reclaim_bytes)}")
         print(
             f"     Details:    Risk: {action.risk} | Reversible: {action.reversible} "
             f"| Admin: {action.requires_admin}"
@@ -1050,6 +1071,22 @@ def render_report(
         "actionable_reclaim_bytes",
         sum(_get_int_field(c, "estimated_reclaim_bytes") for c in actionable),
     )
+    immediate_reclaim_bytes = summary.get(
+        "immediate_reclaim_bytes",
+        sum(
+            _get_int_field(c, "estimated_reclaim_bytes")
+            for c in actionable
+            if _get_field(c, "recommended_action") == "native_cleanup"
+        ),
+    )
+    staged_for_undo_bytes = summary.get(
+        "staged_for_undo_bytes",
+        sum(
+            _get_int_field(c, "estimated_reclaim_bytes")
+            for c in actionable
+            if _get_field(c, "recommended_action") in REVERSIBLE_STAGED_ACTIONS
+        ),
+    )
     review_reclaim_bytes = summary.get(
         "review_reclaim_bytes",
         sum(_get_int_field(c, "estimated_reclaim_bytes") for c in review),
@@ -1135,6 +1172,14 @@ def render_report(
     print(
         f"  • High-Confidence Actionable Space: "
         f"{format_bytes(actionable_reclaim_bytes)} ({actionable_count} items)"
+    )
+    print(
+        f"  ├─ Immediate Vendor Reclaim:     ~{format_bytes(immediate_reclaim_bytes)} "
+        "(frees disk space immediately; approximate for GC tools)"
+    )
+    print(
+        f"  └─ Staged for Undo (Reversible): {format_bytes(staged_for_undo_bytes)} "
+        "(stays on same volume until emptied/finalized)"
     )
     print(
         f"  • Manual Review Space:              "

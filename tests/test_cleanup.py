@@ -192,6 +192,9 @@ def test_cleanup_intelligence_empty_snapshot(tmp_path, empty_snap):
         "informational_count": 0,
         "blocked_count": 0,
         "actionable_reclaim_bytes": 0,
+        "immediate_reclaim_bytes": 0,
+        "staged_for_undo_bytes": 0,
+        "approximate_reclaim_count": 0,
         "review_reclaim_bytes": 0,
         "total_candidates": 0,
     }
@@ -510,3 +513,144 @@ def test_cleanup_intelligence_respects_disable_flags(tmp_path):
     )
     assert called == []
     assert result["all_scored"] == []
+
+
+def test_cleanup_intelligence_honest_storage_accounting_split(tmp_path, monkeypatch):
+    """
+    Verify honest storage accounting in analyze_cleanup_intelligence:
+    - immediate_reclaim_bytes counts ONLY native_cleanup candidates.
+    - staged_for_undo_bytes counts ONLY reversible moves (move_to_trash, clear_cache, quarantine_file).
+    - disable_startup counts as 0 in both immediate_reclaim_bytes and staged_for_undo_bytes.
+    - approximate_reclaim_count counts npm_cache_verify (and not exact native cleanups like brew/pip).
+    """
+    from models.cleanup_candidate import CleanupCandidate
+
+    brew_cache = tmp_path / "Library" / "Caches" / "Homebrew"
+    npm_cache = tmp_path / ".npm"
+    installer_path = tmp_path / "Downloads" / "OldInstaller.dmg"
+    orphan_cache = tmp_path / "Library" / "Caches" / "com.removed.widget"
+    quarantine_target = tmp_path / "Downloads" / "stale_script.sh"
+    plist_path = tmp_path / "Library" / "LaunchAgents" / "com.orphaned.agent.plist"
+
+    brew_cand = CleanupCandidate(
+        id="vendor-homebrew-cleanup",
+        target=str(brew_cache),
+        target_type="directory",
+        category="vendor_managed_cache",
+        safety_tier="A",
+        size_bytes=700 * MB,
+        estimated_reclaim_bytes=600 * MB,
+        recommended_action="native_cleanup",
+        native_cleanup_available=True,
+        native_cleanup_id="homebrew_cleanup",
+        source="Homebrew",
+        disposition="actionable",
+        reversible=False,
+    )
+    npm_cand = CleanupCandidate(
+        id="vendor-npm-cache",
+        target=str(npm_cache),
+        target_type="directory",
+        category="vendor_managed_cache",
+        safety_tier="A",
+        size_bytes=300 * MB,
+        estimated_reclaim_bytes=300 * MB,
+        recommended_action="native_cleanup",
+        native_cleanup_available=True,
+        native_cleanup_id="npm_cache_verify",
+        source="npm",
+        disposition="actionable",
+        reversible=False,
+    )
+    trash_cand = CleanupCandidate(
+        id="installer-old",
+        target=str(installer_path),
+        target_type="file",
+        category="installer",
+        safety_tier="A",
+        size_bytes=400 * MB,
+        estimated_reclaim_bytes=400 * MB,
+        recommended_action="move_to_trash",
+        disposition="actionable",
+        reversible=True,
+    )
+    cache_cand = CleanupCandidate(
+        id="cache-orphan",
+        target=str(orphan_cache),
+        target_type="directory",
+        category="orphaned_cache",
+        safety_tier="A",
+        size_bytes=200 * MB,
+        estimated_reclaim_bytes=200 * MB,
+        recommended_action="clear_cache",
+        disposition="actionable",
+        reversible=True,
+    )
+    quarantine_cand = CleanupCandidate(
+        id="quarantine-item",
+        target=str(quarantine_target),
+        target_type="file",
+        category="temporary",
+        safety_tier="B",
+        size_bytes=50 * MB,
+        estimated_reclaim_bytes=50 * MB,
+        recommended_action="quarantine_file",
+        disposition="actionable",
+        reversible=True,
+    )
+    startup_cand = CleanupCandidate(
+        id="startup-orphaned",
+        target=str(plist_path),
+        target_type="startup_item",
+        category="startup_item",
+        safety_tier="B",
+        size_bytes=4096,
+        # Deliberately non-zero to prove disable_startup is excluded from both storage buckets
+        estimated_reclaim_bytes=10 * MB,
+        recommended_action="disable_startup",
+        disposition="actionable",
+        reversible=True,
+    )
+
+    actionable_list = [
+        brew_cand,
+        npm_cand,
+        trash_cand,
+        cache_cand,
+        quarantine_cand,
+        startup_cand,
+    ]
+
+    monkeypatch.setattr(
+        CL,
+        "score_and_rank_candidates",
+        lambda candidates, snapshot=None, policy=None: {
+            "actionable": list(actionable_list),
+            "review": [],
+            "informational": [],
+            "blocked": [],
+            "top_recommendations": list(actionable_list),
+            "all_scored": list(actionable_list),
+            "disk_context": {},
+        },
+    )
+
+    result = CL.analyze_cleanup_intelligence(
+        {"system": F.system_data()},
+        home_dir=str(tmp_path),
+        include_vendor_probes=False,
+        include_local_inspections=False,
+    )
+    summary = result["summary"]
+
+    assert summary["immediate_reclaim_bytes"] == 600 * MB + 300 * MB
+    assert summary["staged_for_undo_bytes"] == 400 * MB + 200 * MB + 50 * MB
+    # disable_startup's 10 MB is NOT in immediate_reclaim_bytes or staged_for_undo_bytes
+    assert summary["immediate_reclaim_bytes"] + summary["staged_for_undo_bytes"] == (
+        summary["actionable_reclaim_bytes"] - 10 * MB
+    )
+    # Only npm_cache_verify is approximate
+    assert summary["approximate_reclaim_count"] == 1
+    assert CL.is_approximate_reclaim_candidate(npm_cand) is True
+    assert CL.is_approximate_reclaim_candidate(brew_cand) is False
+    assert CL.is_approximate_reclaim_candidate(trash_cand) is False

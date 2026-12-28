@@ -39,6 +39,32 @@ from models.recommendation import create_recommendation, sort_recommendations
 
 ProbeRunner = Callable[[str, Sequence[str]], CommandOutput]
 
+REVERSIBLE_STAGED_ACTIONS = frozenset({
+    "move_to_trash",
+    "clear_cache",
+    "quarantine_file",
+})
+
+APPROXIMATE_RECLAIM_RECIPES = frozenset({
+    "npm_cache_verify",
+})
+
+
+def is_approximate_reclaim_candidate(candidate: CleanupCandidate) -> bool:
+    """
+    Return True when a candidate's estimated reclaimable bytes is an upper-bound
+    approximation (for example, GC-based vendor cleanup like `npm cache verify`
+    which preserves valid referenced cache entries).
+    """
+    if candidate.native_cleanup_id in APPROXIMATE_RECLAIM_RECIPES:
+        return True
+    if (
+        candidate.recommended_action == "native_cleanup"
+        and (candidate.source or "").strip().lower() == "npm"
+    ):
+        return True
+    return False
+
 
 def _positive_number(value: Any) -> Optional[float]:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -513,12 +539,29 @@ def analyze_cleanup_intelligence(
 
     previews = [build_preview_summary(cand) for cand in actionable + review]
 
+    immediate_reclaim_bytes = sum(
+        c.estimated_reclaim_bytes
+        for c in actionable
+        if c.recommended_action == "native_cleanup"
+    )
+    staged_for_undo_bytes = sum(
+        c.estimated_reclaim_bytes
+        for c in actionable
+        if c.recommended_action in REVERSIBLE_STAGED_ACTIONS
+    )
+    approximate_reclaim_count = sum(
+        1 for c in actionable if is_approximate_reclaim_candidate(c)
+    )
+
     summary = {
         "actionable_count": len(actionable),
         "review_count": len(review),
         "informational_count": len(informational),
         "blocked_count": len(blocked),
         "actionable_reclaim_bytes": sum(c.estimated_reclaim_bytes for c in actionable),
+        "immediate_reclaim_bytes": immediate_reclaim_bytes,
+        "staged_for_undo_bytes": staged_for_undo_bytes,
+        "approximate_reclaim_count": approximate_reclaim_count,
         "review_reclaim_bytes": sum(c.estimated_reclaim_bytes for c in review),
         "total_candidates": len(all_scored),
     }

@@ -6,3 +6,4 @@ venv/
 # Generated diagnostic outputs
 diagnostic_report*.json
 .pytest_cache/
+benchmarks/results/

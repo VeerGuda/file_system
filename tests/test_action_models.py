@@ -12,16 +12,23 @@ from Actions import (
     ALLOWED_ACTION_TYPES,
     ALLOWED_NATIVE_CLEANUP_COMMANDS,
     EXECUTABLE_ACTION_TYPES,
+    INCOMPLETE_ACTION_STATES,
     REVERSIBLE_UNDO_ACTION_TYPES,
+    VALID_ACTION_STATES,
     VALID_RISK_LEVELS,
     ActionResult,
     ProposedAction,
     ValidationResult,
+    acquire_action_lock,
     append_history_record,
+    begin_journal_entry,
     execute_action,
+    finalize_journal_entry,
+    find_incomplete_journal_entries,
     format_dry_run_preview,
     get_history_path,
     get_last_reversible_record,
+    get_lock_path,
     get_record_by_id,
     load_history,
     mark_record_undone,
@@ -30,6 +37,7 @@ from Actions import (
     preview_action,
     undo_action,
     undo_last_action,
+    update_journal_state,
     validate_action,
     validate_undo,
 )
@@ -72,9 +80,17 @@ def test_package_exports():
         "format_dry_run_preview",
         "preview_action",
         "execute_action",
+        "VALID_ACTION_STATES",
+        "INCOMPLETE_ACTION_STATES",
         "get_history_path",
+        "get_lock_path",
+        "acquire_action_lock",
         "load_history",
         "append_history_record",
+        "begin_journal_entry",
+        "finalize_journal_entry",
+        "update_journal_state",
+        "find_incomplete_journal_entries",
         "get_record_by_id",
         "get_last_reversible_record",
         "mark_record_undone",
@@ -89,6 +105,8 @@ def test_package_exports():
     assert Actions.EXECUTABLE_ACTION_TYPES is action_validator.EXECUTABLE_ACTION_TYPES
     assert Actions.REVERSIBLE_UNDO_ACTION_TYPES is action_undo.REVERSIBLE_UNDO_ACTION_TYPES
     assert Actions.VALID_RISK_LEVELS is action_models.VALID_RISK_LEVELS
+    assert Actions.VALID_ACTION_STATES is action_history.VALID_ACTION_STATES
+    assert Actions.INCOMPLETE_ACTION_STATES is action_history.INCOMPLETE_ACTION_STATES
     assert Actions.ProposedAction is action_models.ProposedAction
     assert Actions.ValidationResult is action_models.ValidationResult
     assert Actions.ActionResult is action_models.ActionResult
@@ -99,8 +117,14 @@ def test_package_exports():
     assert Actions.preview_action is action_planner.preview_action
     assert Actions.execute_action is action_executor.execute_action
     assert Actions.get_history_path is action_history.get_history_path
+    assert Actions.get_lock_path is action_history.get_lock_path
+    assert Actions.acquire_action_lock is action_history.acquire_action_lock
     assert Actions.load_history is action_history.load_history
     assert Actions.append_history_record is action_history.append_history_record
+    assert Actions.begin_journal_entry is action_history.begin_journal_entry
+    assert Actions.finalize_journal_entry is action_history.finalize_journal_entry
+    assert Actions.update_journal_state is action_history.update_journal_state
+    assert Actions.find_incomplete_journal_entries is action_history.find_incomplete_journal_entries
     assert Actions.get_record_by_id is action_history.get_record_by_id
     assert Actions.get_last_reversible_record is action_history.get_last_reversible_record
     assert Actions.mark_record_undone is action_history.mark_record_undone

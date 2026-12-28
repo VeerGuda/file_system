@@ -37,6 +37,49 @@ _ADMIN_LAUNCH_PREFIXES = (
 _VIRTUAL_URI_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 _DISK_PRESSURE_USED_PCT = 85.0
 _DISK_PRESSURE_FREE_GB = 20.0
+_APPROXIMATE_RECLAIM_RECIPES = frozenset({"npm_cache_verify"})
+_STORAGE_EFFECT_BY_ACTION: Dict[str, str] = {
+    "native_cleanup": "immediate_vendor_reclaim",
+    "move_to_trash": "staged_for_undo",
+    "clear_cache": "staged_for_undo",
+    "quarantine_file": "staged_for_undo",
+    "disable_startup": "no_storage_change",
+}
+
+
+def _compute_storage_effect(
+    action_type: str,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    if isinstance(metadata, dict):
+        explicit = metadata.get("storage_effect")
+        if explicit in ("immediate_vendor_reclaim", "staged_for_undo", "no_storage_change"):
+            return explicit
+    return _STORAGE_EFFECT_BY_ACTION.get(action_type, "no_storage_change")
+
+
+def _is_approximate_reclaim(
+    action_type: str,
+    native_cleanup_id: Optional[str] = None,
+    source: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if isinstance(metadata, dict):
+        if metadata.get("reclaim_is_approximate") is True:
+            return True
+        if native_cleanup_id is None:
+            raw_id = metadata.get("native_cleanup_id")
+            if isinstance(raw_id, str):
+                native_cleanup_id = raw_id
+        if source is None:
+            raw_source = metadata.get("source")
+            if isinstance(raw_source, str):
+                source = raw_source
+    if native_cleanup_id in _APPROXIMATE_RECLAIM_RECIPES:
+        return True
+    if action_type == "native_cleanup" and isinstance(source, str) and source.strip().lower() == "npm":
+        return True
+    return False
 
 
 def _format_bytes_human(num_bytes: int) -> str:
@@ -207,6 +250,12 @@ def plan_action_from_candidate(
     )
 
     impact_type = _compute_impact_type(candidate, disk_context=disk_context)
+    storage_effect = _compute_storage_effect(action_type)
+    reclaim_is_approximate = _is_approximate_reclaim(
+        action_type,
+        native_cleanup_id=candidate.native_cleanup_id,
+        source=candidate.source,
+    )
     requires_admin = _requires_admin_for_action(action_type, candidate.target)
 
     metadata: Dict[str, Any] = {
@@ -218,6 +267,8 @@ def plan_action_from_candidate(
         "benefit": candidate.benefit,
         "actionability": candidate.actionability,
         "estimated_reclaim_bytes": candidate.estimated_reclaim_bytes,
+        "storage_effect": storage_effect,
+        "reclaim_is_approximate": reclaim_is_approximate,
         "native_cleanup_id": candidate.native_cleanup_id,
         "planned_command": planned_command,
         "impact_type": impact_type,
@@ -332,7 +383,22 @@ def format_dry_run_preview(
 
     reclaim_bytes = action.metadata.get("estimated_reclaim_bytes")
     if isinstance(reclaim_bytes, int) and not isinstance(reclaim_bytes, bool) and reclaim_bytes > 0:
-        lines.append(f"  Reclaim:    ~{_format_bytes_human(reclaim_bytes)} ({reclaim_bytes:,} bytes)")
+        storage_effect = _compute_storage_effect(action.action_type, action.metadata)
+        human_size = _format_bytes_human(reclaim_bytes)
+        if storage_effect == "staged_for_undo":
+            lines.append(
+                f"  Staged:     ~{human_size} "
+                "(moves on same volume; retained for undo until finalized/emptied)"
+            )
+        elif storage_effect == "immediate_vendor_reclaim":
+            if _is_approximate_reclaim(action.action_type, metadata=action.metadata):
+                lines.append(
+                    f"  Reclaim:    ~{human_size} (approximate vendor-native free)"
+                )
+            else:
+                lines.append(f"  Reclaim:    ~{human_size} (vendor-native)")
+        else:
+            lines.append(f"  Reclaim:    ~{human_size} ({reclaim_bytes:,} bytes)")
 
     impact_type = action.metadata.get("impact_type")
     meta_parts = [

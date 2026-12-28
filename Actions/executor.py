@@ -13,6 +13,7 @@ Safety invariants:
 - Logs every real execution attempt to atomic action history.
 """
 
+import contextlib
 from datetime import datetime, timezone
 import errno
 import json
@@ -28,7 +29,10 @@ import uuid
 from Actions.history import (
     _resolve_history_path,
     _utc_now_iso,
+    acquire_action_lock,
     append_history_record,
+    begin_journal_entry,
+    finalize_journal_entry,
     generate_record_id,
     load_history,
 )
@@ -506,6 +510,14 @@ def _resolve_target_path(target: str, home_dir: Optional[str]) -> str:
     return _normalize_path(_expand_user_path(target, home_logical))
 
 
+_FILE_MOVING_ACTION_TYPES: FrozenSet[str] = frozenset({
+    "move_to_trash",
+    "quarantine_file",
+    "clear_cache",
+    "disable_startup",
+})
+
+
 def _record_execution_history(
     result: ActionResult,
     action: ProposedAction,
@@ -513,6 +525,7 @@ def _record_execution_history(
     timestamp: str,
     history_path: Optional[str],
     home_dir: Optional[str],
+    state: Optional[str] = None,
 ) -> None:
     record: Dict[str, Any] = {
         "id": generate_record_id(),
@@ -531,6 +544,8 @@ def _record_execution_history(
         "error": result.error,
         "metadata": metadata,
     }
+    if state is not None:
+        record["state"] = state
     append_history_record(record, history_path=history_path, home_dir=home_dir)
 
 
@@ -538,11 +553,14 @@ def _execute_move_to_trash(
     action: ProposedAction,
     target_path: str,
     home_dir: Optional[str],
+    exec_ctx: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[ActionResult, Dict[str, Any]]:
     home_logical, _ = _resolve_home_roots(home_dir)
     trash_dir = _ensure_safe_managed_dir(os.path.join(home_logical, ".Trash"), home_dir=home_dir)
     base = _validate_filename(os.path.basename(target_path.rstrip("/")))
     dest_path = _allocate_unique_path(trash_dir, base)
+    if exec_ctx is not None:
+        exec_ctx["dest_path"] = dest_path
     _safe_move_no_overwrite(target_path, dest_path, home_dir=home_dir, check_protection=True)
 
     result = ActionResult(
@@ -568,6 +586,7 @@ def _execute_quarantine_file(
     target_path: str,
     timestamp_iso: str,
     home_dir: Optional[str],
+    exec_ctx: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[ActionResult, Dict[str, Any]]:
     home_logical, _ = _resolve_home_roots(home_dir)
     quarantine_dir = _ensure_safe_managed_dir(
@@ -577,6 +596,8 @@ def _execute_quarantine_file(
     base = _validate_filename(os.path.basename(target_path.rstrip("/")))
     prefixed_name = f"{_utc_filename_timestamp()}_{_short_id()}_{base}"
     dest_path, meta_path = _allocate_unique_quarantine_path(quarantine_dir, prefixed_name)
+    if exec_ctx is not None:
+        exec_ctx["dest_path"] = dest_path
 
     raw_reason = action.metadata.get("reason")
     reason = (
@@ -637,6 +658,7 @@ def _execute_clear_cache(
     action: ProposedAction,
     target_path: str,
     home_dir: Optional[str],
+    exec_ctx: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[ActionResult, Dict[str, Any]]:
     home_logical, _ = _resolve_home_roots(home_dir)
     backup_dir = _ensure_safe_managed_dir(
@@ -646,6 +668,8 @@ def _execute_clear_cache(
     base = _validate_filename(os.path.basename(target_path.rstrip("/")))
     prefixed_name = f"{_utc_filename_timestamp()}_{_short_id()}_{base}"
     dest_path = _allocate_unique_path(backup_dir, prefixed_name)
+    if exec_ctx is not None:
+        exec_ctx["dest_path"] = dest_path
     _safe_move_no_overwrite(target_path, dest_path, home_dir=home_dir, check_protection=True)
 
     result = ActionResult(
@@ -670,6 +694,7 @@ def _execute_disable_startup(
     action: ProposedAction,
     target_path: str,
     home_dir: Optional[str],
+    exec_ctx: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[ActionResult, Dict[str, Any]]:
     st = os.lstat(target_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -692,6 +717,8 @@ def _execute_disable_startup(
     prefixed_name = f"{_utc_filename_timestamp()}_{_short_id()}_{base}"
     backup_path = _allocate_unique_path(backups_dir, prefixed_name)
     disabled_path = _allocate_unique_path(disabled_dir, prefixed_name)
+    if exec_ctx is not None:
+        exec_ctx["dest_path"] = disabled_path
 
     _copy_regular_file_atomic(target_path, backup_path, home_dir=home_dir, check_protection=True)
     _safe_move_no_overwrite(target_path, disabled_path, home_dir=home_dir, check_protection=True)
@@ -778,6 +805,89 @@ def _execute_native_cleanup(
     return result, meta
 
 
+def _verify_post_move_result(
+    action: ProposedAction,
+    result: ActionResult,
+) -> Tuple[ActionResult, str]:
+    """
+    Verify on-disk move state before marking a file-moving action completed.
+
+    Returns (verified_result, final_state).
+    """
+    if action.action_type not in _FILE_MOVING_ACTION_TYPES or not result.success:
+        return result, ("completed" if result.success else "failed")
+
+    orig_path = result.original_path
+    new_path = result.new_path
+    new_exists = bool(new_path and os.path.lexists(new_path))
+    orig_exists = bool(orig_path and os.path.lexists(orig_path))
+
+    if new_exists and not orig_exists:
+        return result, "completed"
+
+    if new_exists and orig_exists:
+        err = (
+            f"Post-move verification failed: both original '{orig_path}' "
+            f"and destination '{new_path}' exist on disk"
+        )
+        return (
+            ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"FAILED: {err}",
+                original_path=orig_path,
+                new_path=new_path,
+                reversible=False,
+                error=err,
+            ),
+            "recovery_required",
+        )
+
+    if not new_exists and not orig_exists:
+        err = (
+            f"Post-move verification failed: neither original '{orig_path}' "
+            f"nor destination '{new_path}' exists on disk"
+        )
+        return (
+            ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"FAILED: {err}",
+                original_path=orig_path,
+                new_path=None,
+                reversible=False,
+                error=err,
+            ),
+            "recovery_required",
+        )
+
+    err = (
+        f"Post-move verification failed: destination '{new_path}' missing "
+        f"while original '{orig_path}' still exists"
+    )
+    return (
+        ActionResult(
+            success=False,
+            dry_run=False,
+            action_id=action.id,
+            action_type=action.action_type,
+            target=action.target,
+            message=f"FAILED: {err}",
+            original_path=orig_path,
+            new_path=None,
+            reversible=False,
+            error=err,
+        ),
+        "failed",
+    )
+
+
 def execute_action(
     action: ProposedAction,
     dry_run: bool = True,
@@ -786,24 +896,25 @@ def execute_action(
     history_path: Optional[str] = None,
     allow_admin: bool = False,
     native_runner: Optional[NativeRunner] = None,
+    lock_path: Optional[str] = None,
+    lock_timeout: float = 5.0,
 ) -> ActionResult:
     """
     Validate and (when `dry_run=False`) execute a ProposedAction safely.
 
-    Defaults to `dry_run=True`, performing zero filesystem mutations, zero
-    history writes, and zero command executions.
+    Defaults to `dry_run=True`, performing zero locks, zero filesystem
+    mutations, zero history writes, and zero command executions.
     """
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a bool")
 
-    validation = validate_action(
-        action,
-        snapshot=snapshot,
-        home_dir=home_dir,
-        allow_admin=allow_admin,
-    )
-
     if not isinstance(action, ProposedAction):
+        validation = validate_action(
+            action,
+            snapshot=snapshot,
+            home_dir=home_dir,
+            allow_admin=allow_admin,
+        )
         return ActionResult(
             success=False,
             dry_run=dry_run,
@@ -818,122 +929,299 @@ def execute_action(
         )
 
     if dry_run:
+        validation = validate_action(
+            action,
+            snapshot=snapshot,
+            home_dir=home_dir,
+            allow_admin=allow_admin,
+        )
         return _build_preview_result(action, validation, home_dir=home_dir)
 
-    timestamp_iso = _utc_now_iso()
     is_virtual = _is_virtual_vendor_target(action)
-
-    if not validation.valid:
-        reason = validation.reason or "Validation failed"
-        orig_path: Optional[str] = None
-        if not is_virtual:
-            try:
-                orig_path = _resolve_target_path(action.target, home_dir)
-            except Exception:
-                orig_path = action.target
-        result = ActionResult(
-            success=False,
-            dry_run=False,
-            action_id=action.id,
-            action_type=action.action_type,
-            target=action.target,
-            message=f"BLOCKED: {reason}",
-            original_path=orig_path,
-            new_path=None,
-            reversible=False,
-            error=reason,
-        )
+    orig_path_for_error: Optional[str] = None
+    if not is_virtual:
         try:
-            _record_execution_history(
-                result=result,
-                action=action,
-                metadata={"reason": reason},
-                timestamp=timestamp_iso,
-                history_path=history_path,
-                home_dir=home_dir,
+            orig_path_for_error = _resolve_target_path(action.target, home_dir)
+        except Exception:
+            orig_path_for_error = action.target
+
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(
+                acquire_action_lock(
+                    home_dir=home_dir,
+                    lock_path=lock_path,
+                    timeout=lock_timeout,
+                )
             )
-        except (ValueError, OSError):
-            pass
-        return result
-
-    # Verify history path safety and readability BEFORE mutating anything on disk so a
-    # symlinked/corrupt history file is never clobbered and no real mutation goes unlogged.
-    try:
-        load_history(history_path=history_path, home_dir=home_dir)
-    except (ValueError, OSError) as exc:
-        orig_path = None if is_virtual else _resolve_target_path(action.target, home_dir)
-        return ActionResult(
-            success=False,
-            dry_run=False,
-            action_id=action.id,
-            action_type=action.action_type,
-            target=action.target,
-            message=f"ABORTED: Cannot execute action because history file is unreadable: {exc}",
-            original_path=orig_path,
-            new_path=None,
-            reversible=False,
-            error=str(exc),
-        )
-
-    target_path = None if is_virtual else _resolve_target_path(action.target, home_dir)
-    history_meta: Dict[str, Any] = {}
-
-    try:
-        if target_path is not None and action.action_type != "native_cleanup":
-            _check_executor_managed_target_protection(
-                target_path,
-                home_dir=home_dir,
-                history_path=history_path,
+        except TimeoutError as exc:
+            err_msg = str(exc) or "Another cleanup or undo operation is currently in progress"
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"ABORTED: {err_msg}",
+                original_path=orig_path_for_error,
+                new_path=None,
+                reversible=False,
+                error=err_msg,
             )
-
-        if action.action_type == "move_to_trash":
-            assert target_path is not None
-            result, history_meta = _execute_move_to_trash(action, target_path, home_dir)
-        elif action.action_type == "quarantine_file":
-            assert target_path is not None
-            result, history_meta = _execute_quarantine_file(
-                action, target_path, timestamp_iso, home_dir
-            )
-        elif action.action_type == "clear_cache":
-            assert target_path is not None
-            result, history_meta = _execute_clear_cache(action, target_path, home_dir)
-        elif action.action_type == "disable_startup":
-            assert target_path is not None
-            result, history_meta = _execute_disable_startup(action, target_path, home_dir)
-        elif action.action_type == "native_cleanup":
-            result, history_meta = _execute_native_cleanup(action, home_dir, native_runner)
-        else:
-            raise ValueError(f"Unsupported executable action_type: {action.action_type!r}")
-    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
-        if isinstance(exc, subprocess.TimeoutExpired):
-            err_msg = f"Native cleanup command timed out after {exc.timeout}s"
-        else:
+        except (ValueError, OSError) as exc:
             err_msg = str(exc) or exc.__class__.__name__
-        moved_path = exc.moved_path if isinstance(exc, _PartialMoveError) else None
-        result = ActionResult(
-            success=False,
-            dry_run=False,
-            action_id=action.id,
-            action_type=action.action_type,
-            target=action.target,
-            message=f"FAILED: {err_msg}",
-            original_path=target_path,
-            new_path=moved_path,
-            reversible=False,
-            error=err_msg,
-        )
-        history_meta = {"reason": err_msg}
-        if moved_path is not None:
-            history_meta["quarantine_path"] = moved_path
-        if action.action_type == "native_cleanup" and action.metadata.get("native_cleanup_id"):
-            history_meta["native_cleanup_id"] = action.metadata["native_cleanup_id"]
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"ABORTED: Cannot acquire action lock: {err_msg}",
+                original_path=orig_path_for_error,
+                new_path=None,
+                reversible=False,
+                error=err_msg,
+            )
 
-    _record_execution_history(
-        result=result,
-        action=action,
-        metadata=history_meta,
-        timestamp=timestamp_iso,
-        history_path=history_path,
-        home_dir=home_dir,
-    )
-    return result
+        validation = validate_action(
+            action,
+            snapshot=snapshot,
+            home_dir=home_dir,
+            allow_admin=allow_admin,
+        )
+        timestamp_iso = _utc_now_iso()
+
+        if not validation.valid:
+            reason = validation.reason or "Validation failed"
+            result = ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"BLOCKED: {reason}",
+                original_path=orig_path_for_error,
+                new_path=None,
+                reversible=False,
+                error=reason,
+            )
+            try:
+                _record_execution_history(
+                    result=result,
+                    action=action,
+                    metadata={"reason": reason},
+                    timestamp=timestamp_iso,
+                    history_path=history_path,
+                    home_dir=home_dir,
+                    state="failed",
+                )
+            except (ValueError, OSError):
+                pass
+            return result
+
+        # Verify history path safety and readability BEFORE mutating anything on disk so a
+        # symlinked/corrupt history file is never clobbered and no real mutation goes unlogged.
+        try:
+            load_history(history_path=history_path, home_dir=home_dir)
+        except (ValueError, OSError) as exc:
+            orig_path = None if is_virtual else _resolve_target_path(action.target, home_dir)
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"ABORTED: Cannot execute action because history file is unreadable: {exc}",
+                original_path=orig_path,
+                new_path=None,
+                reversible=False,
+                error=str(exc),
+            )
+
+        target_path = None if is_virtual else _resolve_target_path(action.target, home_dir)
+
+        if target_path is not None and action.action_type != "native_cleanup":
+            try:
+                _check_executor_managed_target_protection(
+                    target_path,
+                    home_dir=home_dir,
+                    history_path=history_path,
+                )
+            except ValueError as exc:
+                err_msg = str(exc) or exc.__class__.__name__
+                result = ActionResult(
+                    success=False,
+                    dry_run=False,
+                    action_id=action.id,
+                    action_type=action.action_type,
+                    target=action.target,
+                    message=f"FAILED: {err_msg}",
+                    original_path=target_path,
+                    new_path=None,
+                    reversible=False,
+                    error=err_msg,
+                )
+                try:
+                    _record_execution_history(
+                        result=result,
+                        action=action,
+                        metadata={"reason": err_msg},
+                        timestamp=timestamp_iso,
+                        history_path=history_path,
+                        home_dir=home_dir,
+                        state="failed",
+                    )
+                except (ValueError, OSError):
+                    pass
+                return result
+
+        initial_meta: Dict[str, Any] = {}
+        if action.description:
+            initial_meta["reason"] = action.description
+        if action.action_type == "native_cleanup" and action.metadata.get("native_cleanup_id"):
+            initial_meta["native_cleanup_id"] = action.metadata["native_cleanup_id"]
+
+        try:
+            journal_entry = begin_journal_entry(
+                {
+                    "action_id": action.id,
+                    "timestamp": timestamp_iso,
+                    "action_type": action.action_type,
+                    "target": action.target,
+                    "original_path": target_path,
+                    "new_path": None,
+                    "success": False,
+                    "reversible": False,
+                    "undone": False,
+                    "undone_at": None,
+                    "source_recommendation_id": action.source_recommendation_id,
+                    "message": f"Executing {action.action_type} on '{action.target}'",
+                    "error": None,
+                    "metadata": initial_meta,
+                },
+                state="executing",
+                history_path=history_path,
+                home_dir=home_dir,
+            )
+            journal_id = journal_entry["id"]
+        except (ValueError, OSError) as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"ABORTED: Cannot write pre-mutation action journal: {err_msg}",
+                original_path=target_path,
+                new_path=None,
+                reversible=False,
+                error=err_msg,
+            )
+
+        history_meta: Dict[str, Any] = {}
+        exec_ctx: Dict[str, Optional[str]] = {"dest_path": None}
+        final_state = "failed"
+
+        try:
+            if action.action_type == "move_to_trash":
+                assert target_path is not None
+                result, history_meta = _execute_move_to_trash(
+                    action, target_path, home_dir, exec_ctx=exec_ctx
+                )
+            elif action.action_type == "quarantine_file":
+                assert target_path is not None
+                result, history_meta = _execute_quarantine_file(
+                    action, target_path, timestamp_iso, home_dir, exec_ctx=exec_ctx
+                )
+            elif action.action_type == "clear_cache":
+                assert target_path is not None
+                result, history_meta = _execute_clear_cache(
+                    action, target_path, home_dir, exec_ctx=exec_ctx
+                )
+            elif action.action_type == "disable_startup":
+                assert target_path is not None
+                result, history_meta = _execute_disable_startup(
+                    action, target_path, home_dir, exec_ctx=exec_ctx
+                )
+            elif action.action_type == "native_cleanup":
+                result, history_meta = _execute_native_cleanup(action, home_dir, native_runner)
+            else:
+                raise ValueError(f"Unsupported executable action_type: {action.action_type!r}")
+
+            result, final_state = _verify_post_move_result(action, result)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                err_msg = f"Native cleanup command timed out after {exc.timeout}s"
+            else:
+                err_msg = str(exc) or exc.__class__.__name__
+
+            if isinstance(exc, _PartialMoveError):
+                moved_path: Optional[str] = exc.moved_path
+                final_state = "partially_completed"
+            else:
+                candidate_dest = exec_ctx.get("dest_path")
+                if (
+                    action.action_type in _FILE_MOVING_ACTION_TYPES
+                    and target_path is not None
+                    and candidate_dest is not None
+                    and not os.path.lexists(target_path)
+                    and os.path.lexists(candidate_dest)
+                ):
+                    moved_path = candidate_dest
+                    final_state = "recovery_required"
+                else:
+                    moved_path = None
+                    final_state = "failed"
+
+            result = ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=action.id,
+                action_type=action.action_type,
+                target=action.target,
+                message=f"FAILED: {err_msg}",
+                original_path=target_path,
+                new_path=moved_path,
+                reversible=False,
+                error=err_msg,
+            )
+            history_meta = {"reason": err_msg}
+            if moved_path is not None:
+                history_meta["quarantine_path"] = moved_path
+            if action.action_type == "native_cleanup" and action.metadata.get("native_cleanup_id"):
+                history_meta["native_cleanup_id"] = action.metadata["native_cleanup_id"]
+
+        try:
+            finalize_journal_entry(
+                journal_id,
+                state=final_state,
+                success=result.success,
+                new_path=result.new_path,
+                message=result.message,
+                error=result.error,
+                reversible=result.reversible,
+                metadata_updates=history_meta,
+                history_path=history_path,
+                home_dir=home_dir,
+            )
+        except (KeyError, ValueError, OSError) as fin_exc:
+            fin_err = str(fin_exc) or fin_exc.__class__.__name__
+            if result.success:
+                return ActionResult(
+                    success=False,
+                    dry_run=False,
+                    action_id=action.id,
+                    action_type=action.action_type,
+                    target=action.target,
+                    message=(
+                        f"PARTIAL: Executed action '{action.id}', but failed to finalize "
+                        f"journal record '{journal_id}': {fin_err}"
+                    ),
+                    original_path=result.original_path,
+                    new_path=result.new_path,
+                    reversible=False,
+                    error=f"Action executed on disk, but failed to update history: {fin_err}",
+                )
+
+        return result

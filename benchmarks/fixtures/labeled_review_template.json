@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "schema_version": "1.0",
+    "description": "Template for human-labeled evaluation of cleanup recommendations. Never assume recommendations are valid without manual review.",
+    "allowed_labels": ["valid", "false_positive", "missed"],
+    "reviewer": "replace-with-reviewer-name",
+    "machine_state_id": "macos-baseline-example-001",
+    "reviewed_at": "2026-12-28T00:00:00Z"
+  },
+  "labeled_items": [
+    {
+      "candidate_id": "vendor-homebrew-cleanup",
+      "category": "vendor_managed_cache",
+      "target": "~/Library/Caches/Homebrew",
+      "recommended_action": "native_cleanup",
+      "estimated_reclaim_bytes": 738197504,
+      "label": "valid",
+      "notes": "Confirmed outdated formula downloads via `brew cleanup --dry-run`; safely rebuildable."
+    },
+    {
+      "candidate_id": "installer-old-zoom-dmg",
+      "category": "installer",
+      "target": "~/Downloads/ZoomInstaller.dmg",
+      "recommended_action": "move_to_trash",
+      "estimated_reclaim_bytes": 165675008,
+      "label": "valid",
+      "notes": "App is already installed in /Applications; installer is >120 days old and safe to stage in Trash."
+    },
+    {
+      "candidate_id": "cache-com-example-active-tool",
+      "category": "cache",
+      "target": "~/Library/Caches/com.example.local-ml-models",
+      "recommended_action": "clear_cache",
+      "estimated_reclaim_bytes": 536870912,
+      "label": "false_positive",
+      "notes": "Contains multi-hundred-MB offline model weights that are expensive to re-download on a slow connection."
+    }
+  ],
+  "missed_opportunities": [
+    {
+      "category": "developer_cache",
+      "target": "~/Library/Developer/CoreSimulator/Caches",
+      "estimated_reclaim_bytes": 1073741824,
+      "label": "missed",
+      "notes": "Stale iOS simulator runtime cache was not surfaced by the current scan."
+    }
+  ]
+}

@@ -14,16 +14,19 @@ Safety invariants:
   records undone atomically.
 """
 
+import contextlib
 import os
 import stat
 from typing import Any, Dict, Optional, Tuple
 
 from Actions.executor import _safe_move_no_overwrite
 from Actions.history import (
+    INCOMPLETE_ACTION_STATES,
+    acquire_action_lock,
     get_last_reversible_record,
     get_record_by_id,
-    load_history,
     mark_record_undone,
+    update_journal_state,
 )
 from Actions.models import ActionResult, ValidationResult
 from Actions.validator import (
@@ -441,6 +444,17 @@ def validate_undo(
             reason=reason,
             checks=checks,
         )
+    record_state = record.get("state")
+    if record_state in INCOMPLETE_ACTION_STATES:
+        checks["not_already_undone"] = False
+        return ValidationResult(
+            valid=False,
+            reason=(
+                f"Action '{record_id}' is in incomplete state '{record_state}' "
+                f"and requires recovery before undo"
+            ),
+            checks=checks,
+        )
     checks["not_already_undone"] = True
 
     # Gate 5: Both original_path and new_path are valid absolute paths without '..' or null bytes
@@ -620,12 +634,15 @@ def undo_action(
     home_dir: Optional[str] = None,
     history_path: Optional[str] = None,
     allow_admin: bool = False,
+    lock_path: Optional[str] = None,
+    lock_timeout: float = 5.0,
 ) -> ActionResult:
     """
     Validate and restore a previously executed reversible action by record `id`
     or `action_id`.
 
-    When `dry_run=True`, performs zero filesystem or history mutations.
+    When `dry_run=True`, performs zero locks, zero filesystem mutations, and
+    zero history mutations.
     """
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a bool")
@@ -695,63 +712,210 @@ def undo_action(
             error=None,
         )
 
-    # Pre-check history readability before performing any disk mutation.
-    try:
-        load_history(history_path=history_path, home_dir=home_dir)
-    except (ValueError, OSError) as exc:
-        err = str(exc) or exc.__class__.__name__
-        return ActionResult(
-            success=False,
-            dry_run=False,
-            action_id=record_id,
-            action_type=record_action_type,
-            target=original_path,
-            original_path=new_path,
-            new_path=None,
-            reversible=False,
-            message=f"ABORTED: Cannot undo action because history file is unreadable: {err}",
-            error=err,
-        )
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(
+                acquire_action_lock(
+                    home_dir=home_dir,
+                    lock_path=lock_path,
+                    timeout=lock_timeout,
+                )
+            )
+        except TimeoutError as exc:
+            err = str(exc) or "Another cleanup or undo operation is currently in progress"
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=None,
+                reversible=False,
+                message=f"ABORTED: {err}",
+                error=err,
+            )
+        except (ValueError, OSError) as exc:
+            err = str(exc) or exc.__class__.__name__
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=None,
+                reversible=False,
+                message=f"ABORTED: Cannot acquire action lock: {err}",
+                error=err,
+            )
 
-    requires_admin = _record_requires_admin(record)
-    try:
-        if not os.path.lexists(new_path):
-            raise FileNotFoundError(f"Staged source path no longer exists: '{new_path}'")
-        if os.path.islink(new_path):
-            raise ValueError(f"Refusing to restore symbolic link source: '{new_path}'")
-        if os.path.lexists(original_path):
-            raise FileExistsError(f"Destination path already exists: '{original_path}'")
-        _ensure_restore_parent_dir(original_path, home_dir=home_dir)
-        _reverify_restore_immediately_before_move(
-            new_norm=new_path,
-            orig_norm=original_path,
-            action_type=record_action_type,
-            requires_admin=requires_admin,
-            home_dir=home_dir,
-            allow_admin=allow_admin,
-        )
-        _safe_move_no_overwrite(new_path, original_path, check_protection=False)
-    except (OSError, ValueError) as exc:
-        err = str(exc) or exc.__class__.__name__
-        return ActionResult(
-            success=False,
-            dry_run=False,
-            action_id=record_id,
-            action_type=record_action_type,
-            target=original_path,
-            original_path=new_path,
-            new_path=None,
-            reversible=False,
-            message=f"UNDO FAILED: {err}",
-            error=err,
-        )
+        # Re-read and re-validate inside the exclusive lock to prevent concurrent races.
+        try:
+            record = get_record_by_id(action_id, history_path=history_path, home_dir=home_dir)
+        except (ValueError, OSError) as exc:
+            err = str(exc) or exc.__class__.__name__
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=None,
+                reversible=False,
+                message=f"ABORTED: Cannot undo action because history file is unreadable: {err}",
+                error=err,
+            )
 
-    try:
-        mark_record_undone(record_id, history_path=history_path, home_dir=home_dir)
-    except (KeyError, ValueError, OSError) as exc:
-        err = str(exc) or exc.__class__.__name__
+        if record is None:
+            err = f"Action record '{action_id}' not found in history"
+            return _undo_failure_result(
+                dry_run=False,
+                action_id=action_id,
+                message=f"UNDO FAILED: {err}",
+                error=err,
+            )
+
+        validation = validate_undo(record, home_dir=home_dir, allow_admin=allow_admin)
+        record_id = _extract_record_identifier(record) or action_id
+        record_action_type = (
+            record["action_type"]
+            if isinstance(record.get("action_type"), str) and record["action_type"].strip()
+            else "undo"
+        )
+        raw_orig = (
+            record.get("original_path") if isinstance(record.get("original_path"), str) else None
+        )
+        raw_new = record.get("new_path") if isinstance(record.get("new_path"), str) else None
+
+        if not validation.valid:
+            reason = validation.reason or "Undo validation failed"
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=raw_orig or "",
+                original_path=raw_new,
+                new_path=raw_orig,
+                reversible=False,
+                message=f"BLOCKED: {reason}",
+                error=reason,
+            )
+
+        assert raw_orig is not None and raw_new is not None
+        original_path = _normalize_path(raw_orig)
+        new_path = _normalize_path(raw_new)
+
+        # Transition journal record to 'undoing' BEFORE moving on disk.
+        try:
+            update_journal_state(
+                record_id,
+                "undoing",
+                history_path=history_path,
+                home_dir=home_dir,
+            )
+        except (KeyError, ValueError, OSError) as exc:
+            err = str(exc) or exc.__class__.__name__
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=None,
+                reversible=False,
+                message=f"ABORTED: Cannot update action journal before undo: {err}",
+                error=err,
+            )
+
+        requires_admin = _record_requires_admin(record)
+        move_attempted = False
+        try:
+            if not os.path.lexists(new_path):
+                raise FileNotFoundError(f"Staged source path no longer exists: '{new_path}'")
+            if os.path.islink(new_path):
+                raise ValueError(f"Refusing to restore symbolic link source: '{new_path}'")
+            if os.path.lexists(original_path):
+                raise FileExistsError(f"Destination path already exists: '{original_path}'")
+            _ensure_restore_parent_dir(original_path, home_dir=home_dir)
+            _reverify_restore_immediately_before_move(
+                new_norm=new_path,
+                orig_norm=original_path,
+                action_type=record_action_type,
+                requires_admin=requires_admin,
+                home_dir=home_dir,
+                allow_admin=allow_admin,
+            )
+            move_attempted = True
+            _safe_move_no_overwrite(new_path, original_path, check_protection=False)
+            if not os.path.lexists(original_path):
+                raise OSError(
+                    f"Post-restore verification failed: '{original_path}' does not exist after move"
+                )
+        except (OSError, ValueError) as exc:
+            err = str(exc) or exc.__class__.__name__
+            staged_exists = os.path.lexists(new_path)
+            orig_exists = os.path.lexists(original_path) if move_attempted else False
+            if (not move_attempted and staged_exists) or (not orig_exists and staged_exists):
+                try:
+                    update_journal_state(
+                        record_id,
+                        "completed",
+                        error=f"Undo failed before move: {err}",
+                        history_path=history_path,
+                        home_dir=home_dir,
+                    )
+                except (KeyError, ValueError, OSError):
+                    pass
+            else:
+                try:
+                    update_journal_state(
+                        record_id,
+                        "recovery_required",
+                        error=f"Undo left ambiguous filesystem state: {err}",
+                        history_path=history_path,
+                        home_dir=home_dir,
+                    )
+                except (KeyError, ValueError, OSError):
+                    pass
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=original_path if orig_exists else None,
+                reversible=False,
+                message=f"UNDO FAILED: {err}",
+                error=err,
+            )
+
+        try:
+            mark_record_undone(record_id, history_path=history_path, home_dir=home_dir)
+        except (KeyError, ValueError, OSError) as exc:
+            err = str(exc) or exc.__class__.__name__
+            return ActionResult(
+                success=False,
+                dry_run=False,
+                action_id=record_id,
+                action_type=record_action_type,
+                target=original_path,
+                original_path=new_path,
+                new_path=original_path,
+                reversible=False,
+                message=(
+                    f"PARTIAL: Restored '{original_path}' from '{new_path}', "
+                    f"but failed to mark history record '{record_id}' as undone: {err}"
+                ),
+                error=f"Restored file on disk, but failed to update history: {err}",
+            )
+
         return ActionResult(
-            success=False,
+            success=True,
             dry_run=False,
             action_id=record_id,
             action_type=record_action_type,
@@ -759,25 +923,9 @@ def undo_action(
             original_path=new_path,
             new_path=original_path,
             reversible=False,
-            message=(
-                f"PARTIAL: Restored '{original_path}' from '{new_path}', "
-                f"but failed to mark history record '{record_id}' as undone: {err}"
-            ),
-            error=f"Restored file on disk, but failed to update history: {err}",
+            message=f"Restored '{original_path}' from '{new_path}'",
+            error=None,
         )
-
-    return ActionResult(
-        success=True,
-        dry_run=False,
-        action_id=record_id,
-        action_type=record_action_type,
-        target=original_path,
-        original_path=new_path,
-        new_path=original_path,
-        reversible=False,
-        message=f"Restored '{original_path}' from '{new_path}'",
-        error=None,
-    )
 
 
 def undo_last_action(
@@ -785,6 +933,8 @@ def undo_last_action(
     home_dir: Optional[str] = None,
     history_path: Optional[str] = None,
     allow_admin: bool = False,
+    lock_path: Optional[str] = None,
+    lock_timeout: float = 5.0,
 ) -> ActionResult:
     """
     Find the most recent succeeded, reversible, not-yet-undone history record
@@ -826,4 +976,6 @@ def undo_last_action(
         home_dir=home_dir,
         history_path=history_path,
         allow_admin=allow_admin,
+        lock_path=lock_path,
+        lock_timeout=lock_timeout,
     )
