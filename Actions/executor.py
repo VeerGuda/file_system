@@ -23,7 +23,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from typing import Any, Callable, Dict, FrozenSet, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 import uuid
 
 from Actions.history import (
@@ -898,6 +898,8 @@ def execute_action(
     native_runner: Optional[NativeRunner] = None,
     lock_path: Optional[str] = None,
     lock_timeout: float = 5.0,
+    live_process_check: bool = False,
+    process_collector: Optional[Callable[[], List[Dict[str, Any]]]] = None,
 ) -> ActionResult:
     """
     Validate and (when `dry_run=False`) execute a ProposedAction safely.
@@ -914,6 +916,8 @@ def execute_action(
             snapshot=snapshot,
             home_dir=home_dir,
             allow_admin=allow_admin,
+            live_process_check=live_process_check,
+            process_collector=process_collector,
         )
         return ActionResult(
             success=False,
@@ -934,6 +938,8 @@ def execute_action(
             snapshot=snapshot,
             home_dir=home_dir,
             allow_admin=allow_admin,
+            live_process_check=live_process_check,
+            process_collector=process_collector,
         )
         return _build_preview_result(action, validation, home_dir=home_dir)
 
@@ -988,6 +994,8 @@ def execute_action(
             snapshot=snapshot,
             home_dir=home_dir,
             allow_admin=allow_admin,
+            live_process_check=live_process_check,
+            process_collector=process_collector,
         )
         timestamp_iso = _utc_now_iso()
 

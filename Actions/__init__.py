@@ -43,6 +43,8 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "validate_undo": ("Actions.undo", "validate_undo"),
     "undo_action": ("Actions.undo", "undo_action"),
     "undo_last_action": ("Actions.undo", "undo_last_action"),
+    "collect_recovery_summary": ("Actions.recovery", "collect_recovery_summary"),
+    "format_recovery_report": ("Actions.recovery", "format_recovery_report"),
 }
 
 __all__ = [
@@ -77,6 +79,8 @@ __all__ = [
     "validate_undo",
     "undo_action",
     "undo_last_action",
+    "collect_recovery_summary",
+    "format_recovery_report",
 ]
 
 

@@ -22,10 +22,12 @@ from Actions import (
     acquire_action_lock,
     append_history_record,
     begin_journal_entry,
+    collect_recovery_summary,
     execute_action,
     finalize_journal_entry,
     find_incomplete_journal_entries,
     format_dry_run_preview,
+    format_recovery_report,
     get_history_path,
     get_last_reversible_record,
     get_lock_path,
@@ -45,6 +47,7 @@ from Actions import executor as action_executor
 from Actions import history as action_history
 from Actions import models as action_models
 from Actions import planner as action_planner
+from Actions import recovery as action_recovery
 from Actions import undo as action_undo
 from Actions import validator as action_validator
 
@@ -98,6 +101,8 @@ def test_package_exports():
         "validate_undo",
         "undo_action",
         "undo_last_action",
+        "collect_recovery_summary",
+        "format_recovery_report",
     }
     assert set(Actions.__all__) == expected_all
     assert Actions.ALLOWED_ACTION_TYPES is action_models.ALLOWED_ACTION_TYPES
@@ -131,6 +136,8 @@ def test_package_exports():
     assert Actions.validate_undo is action_undo.validate_undo
     assert Actions.undo_action is action_undo.undo_action
     assert Actions.undo_last_action is action_undo.undo_last_action
+    assert Actions.collect_recovery_summary is action_recovery.collect_recovery_summary
+    assert Actions.format_recovery_report is action_recovery.format_recovery_report
     assert expected_all.issubset(set(dir(Actions)))
     with pytest.raises(AttributeError):
         _ = getattr(Actions, "nonexistent_symbol")

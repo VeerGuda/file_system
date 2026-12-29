@@ -5,11 +5,12 @@ main.py
 Central Orchestrator and Diagnostic / Safe Cleanup CLI for the
 File Cleanup / System Inspector (macOS Prototype).
 
-Default operation (--scan, --dry-run, --actions, --history) is strictly
-read-only: zero filesystem mutations, zero cleanup commands executed, and
-zero history writes. Explicit single-action execution (--execute ACTION_ID)
-and restore (--undo / --undo-last) are strictly opt-in, validated immediately
-before execution, and logged to action history.
+Default operation (--scan, --dry-run, --actions, --history, --recovery) is
+strictly read-only on user targets: zero user-file mutations, zero cleanup
+commands executed, and zero history writes. Explicit execution
+(--execute ACTION_ID [ACTION_ID ...]) and restore (--undo / --undo-last) are
+strictly opt-in, validated live immediately before execution, and logged to
+action history.
 """
 
 import argparse
@@ -18,7 +19,7 @@ import json
 import math
 import os
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 # Add workspace directory to sys.path
 WORKSPACE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +27,12 @@ if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
 from Actions.executor import execute_action
-from Actions.history import get_history_path, get_record_by_id, load_history
+from Actions.history import (
+    find_incomplete_journal_entries,
+    get_history_path,
+    get_record_by_id,
+    load_history,
+)
 from Actions.models import ActionResult, ProposedAction, ValidationResult
 from Actions.planner import (
     _build_preview_result,
@@ -35,6 +41,7 @@ from Actions.planner import (
     format_dry_run_preview,
     plan_actions,
 )
+from Actions.recovery import collect_recovery_summary, format_recovery_report
 from Actions.undo import undo_action, undo_last_action
 from Actions.validator import validate_action
 from Analysis.cleanup import (
@@ -47,6 +54,16 @@ from Analysis.policy import DEFAULT_POLICY, PolicyConfig
 from Analysis.recipes import get_recipe
 from Analysis.security import analyze_security
 from models.recommendation import sort_recommendations
+from models.scan_session import (
+    ScanSession,
+    create_scan_session,
+    get_session_action,
+    is_session_expired,
+    load_latest_session,
+    load_scan_session,
+    record_session_execution,
+    save_scan_session,
+)
 from models.snapshot import build_snapshot
 
 _CATEGORY_LABELS: Dict[str, str] = {
@@ -372,6 +389,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Display recorded action execution history (read-only; skips full system scan)",
     )
     parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help=(
+            "Display read-only recovery & undo-retained storage summary across Trash, "
+            "quarantine, cache backups, and startup backups (supports --json; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
         "--undo-last",
         action="store_true",
         help=(
@@ -392,13 +417,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--execute",
         metavar="ACTION_ID",
+        nargs="+",
         type=str,
         default=None,
         help=(
-            "Explicitly opt in to execute ONE planned safe action by its Action ID "
-            "from a fresh scan (prompts for 'yes' confirmation unless --yes is passed; "
-            "supports --dry-run)"
+            "Explicitly opt in to execute one or more planned safe actions by Action ID "
+            "(uses matching saved session or fresh scan; re-validates live before execution; "
+            "prompts for 'yes' confirmation unless --yes is passed; supports --dry-run)"
         ),
+    )
+    parser.add_argument(
+        "--session",
+        metavar="SESSION_ID",
+        type=str,
+        default=None,
+        help=(
+            "Use a specific saved scan session for --execute "
+            "(avoids rescanning unrelated collectors; still re-validates live)"
+        ),
+    )
+    parser.add_argument(
+        "--no-session",
+        action="store_true",
+        help="Skip saving a scan session file after --scan, --dry-run, or --actions",
     )
     parser.add_argument(
         "--yes",
@@ -601,7 +642,7 @@ def build_json_report(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
     planned_actions = diagnostics.get("planned_actions", [])
     dry_run_results = diagnostics.get("dry_run_results", [])
 
-    return {
+    report: Dict[str, Any] = {
         "timestamp": snapshot.get("timestamp"),
         "scan_mode": diagnostics.get("scan_mode", "deep"),
         "system_vitals": snapshot.get("system"),
@@ -620,6 +661,10 @@ def build_json_report(diagnostics: Dict[str, Any]) -> Dict[str, Any]:
         ],
         "snapshot": snapshot,
     }
+    session_id = diagnostics.get("session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        report["session_id"] = session_id
+    return report
 
 
 def _coerce_validation(item: Any) -> Optional[ValidationResult]:
@@ -739,9 +784,17 @@ def render_planned_actions(
 def render_history(
     records: Sequence[Dict[str, Any]],
     show_all: bool = False,
+    incomplete_entries: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> None:
     """Render recorded action execution history in read-only terminal format."""
     print_header("ACTION EXECUTION HISTORY (READ-ONLY)")
+
+    incomplete = list(incomplete_entries or [])
+    if incomplete:
+        print(
+            f"  [WARNING] {len(incomplete)} incomplete/recovery-required journal "
+            "entry(ies) detected — run --recovery to inspect.\n"
+        )
 
     items = list(records or [])
     if not items:
@@ -826,18 +879,68 @@ def handle_history_command(
         _emit_cli_error(f"Failed to read action history: {err}", as_json=as_json)
         return 1
 
+    try:
+        incomplete_entries = find_incomplete_journal_entries(
+            history_path=history_path,
+            home_dir=home_dir,
+        )
+    except (ValueError, OSError):
+        incomplete_entries = []
+
     if as_json:
         effective_path = history_path if history_path is not None else get_history_path(home_dir=home_dir)
         payload = {
             "history_path": effective_path,
             "count": len(records),
+            "incomplete_count": len(incomplete_entries),
             "records": records,
         }
         print(json.dumps(payload, indent=2, default=str))
         return 0
 
-    render_history(records, show_all=show_all)
+    render_history(records, show_all=show_all, incomplete_entries=incomplete_entries)
     return 0
+
+
+def handle_recovery_command(
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    history_path: Optional[str] = None,
+) -> int:
+    """Strictly read-only handler for `--recovery`. Never runs a system scan."""
+    summary = collect_recovery_summary(home_dir=home_dir, history_path=history_path)
+    if as_json:
+        print(json.dumps(summary, indent=2, default=str))
+    else:
+        print(format_recovery_report(summary))
+    return 1 if summary.get("errors") else 0
+
+
+def _persist_scan_session(
+    diagnostics: Dict[str, Any],
+    home_dir: Optional[str] = None,
+    progress_stream: Optional[Any] = None,
+) -> Optional[str]:
+    """
+    Create and atomically save a ScanSession for a completed read-only scan.
+    Fails gracefully so unwritable or symlinked `.file_cleanup` never breaks a scan.
+    """
+    try:
+        session = create_scan_session(
+            snapshot=diagnostics.get("snapshot", {}),
+            recommendations=diagnostics.get("all_recommendations", []),
+            proposed_actions=diagnostics.get("planned_actions", []),
+            scan_mode=diagnostics.get("scan_mode", "deep"),
+        )
+        save_scan_session(session, home_dir=home_dir)
+        diagnostics["session_id"] = session.session_id
+        return session.session_id
+    except (OSError, ValueError) as exc:
+        _emit_progress(
+            progress_stream,
+            f"Note: unable to save scan session ({exc}); continuing read-only scan.",
+        )
+        return None
 
 
 def handle_undo_command(
@@ -896,8 +999,29 @@ def handle_undo_command(
     return 0 if result.success else 1
 
 
+def _normalize_execute_action_ids(
+    raw_ids: Optional[Union[str, Sequence[str]]],
+) -> Optional[List[str]]:
+    """Normalize a single Action ID or sequence of Action IDs, deduplicating in order."""
+    if isinstance(raw_ids, str):
+        cleaned = raw_ids.strip()
+        return [cleaned] if cleaned else None
+    if isinstance(raw_ids, Sequence) and not isinstance(raw_ids, (bytes, bytearray)):
+        normalized: List[str] = []
+        seen = set()
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                return None
+            cleaned = item.strip()
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized if normalized else None
+    return None
+
+
 def handle_execute_command(
-    action_id: str,
+    action_ids: Optional[Union[str, Sequence[str]]] = None,
     dry_run: bool = False,
     assume_yes: bool = False,
     as_json: bool = False,
@@ -908,83 +1032,314 @@ def handle_execute_command(
     mode: str = "deep",
     max_workers: int = 4,
     use_cache: bool = True,
+    session_id: Optional[str] = None,
+    live_process_check: Optional[bool] = None,
+    *,
+    action_id: Optional[Union[str, Sequence[str]]] = None,
 ) -> int:
     """
-    Explicitly opt in to execute ONE planned safe action matching `action_id`
-    from a fresh scan. Validates before execution and requires explicit 'yes'
+    Explicitly opt in to execute one or more planned safe actions matching
+    `action_ids` (from an active saved ScanSession or a fresh scan). Re-validates
+    every selected action live before execution and requires explicit 'yes'
     confirmation unless `assume_yes=True` or `dry_run=True`.
     """
-    if not isinstance(action_id, str) or not action_id.strip():
-        _emit_cli_error("Action ID for --execute must be a non-empty string.", as_json=as_json)
-        return 1
-
-    target_action_id = action_id.strip()
-    progress_stream = sys.stderr
-    _emit_progress(
-        progress_stream,
-        f"Running fresh read-only scan to locate planned action '{target_action_id}'...",
-    )
-
-    diagnostics = run_diagnostics(
-        include_vendor_probes=include_vendor_probes,
-        dry_run=True,
-        home_dir=home_dir,
-        progress_stream=progress_stream,
-        mode=mode,
-        max_workers=max_workers,
-        use_cache=use_cache,
-    )
-
-    matched_entry: Optional[Tuple[ProposedAction, ValidationResult, ActionResult]] = None
-    for entry in diagnostics["dry_run_entries"]:
-        if entry[0].id == target_action_id:
-            matched_entry = entry
-            break
-
-    if matched_entry is None:
-        err = (
-            f"Action ID '{target_action_id}' was not found among current planned actionable "
-            "proposals (it may be invalid, stale, or not actionable/blocked). "
-            "Run with --actions to view current Action IDs."
-        )
+    raw_ids = action_ids if action_ids is not None else action_id
+    requested_ids = _normalize_execute_action_ids(raw_ids)
+    if not requested_ids:
         _emit_cli_error(
-            err,
+            "Action ID(s) for --execute must be non-empty string(s).",
             as_json=as_json,
-            extra={"dry_run": dry_run, "action_id": target_action_id, "message": err},
         )
         return 1
 
-    action, validation, preview_result = matched_entry
-    preview_text = format_dry_run_preview(action, validation, home_dir=home_dir)
+    progress_stream = sys.stderr
+    active_session: Optional[ScanSession] = None
+    resolved_session_id: Optional[str] = None
+    snapshot: Optional[Dict[str, Any]] = None
+    selected_actions: List[ProposedAction] = []
 
-    if not validation.valid:
-        if as_json:
-            print(json.dumps(preview_result.to_dict(), indent=2, default=str))
-        else:
-            print_header("ACTION EXECUTION BLOCKED (NO FILES MODIFIED)")
-            print(preview_text)
-            print(
-                f"\n  Action '{action.id}' failed pre-execution validation and was not executed."
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            _emit_cli_error(
+                "Session ID for --session must be a non-empty string.",
+                as_json=as_json,
             )
+            return 1
+        req_sid = session_id.strip()
+
+        def _emit_session_error(err_msg: str, aid: str) -> int:
+            _emit_cli_error(
+                err_msg,
+                as_json=as_json,
+                extra={
+                    "dry_run": dry_run,
+                    "session_id": req_sid,
+                    "action_id": aid,
+                    "action_ids": requested_ids,
+                    "message": err_msg,
+                },
+            )
+            return 1
+
+        try:
+            loaded = load_scan_session(req_sid, home_dir=home_dir)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return _emit_session_error(
+                f"Scan session '{req_sid}' could not be loaded ({exc}). "
+                "Please run a fresh scan with --scan.",
+                requested_ids[0],
+            )
+
+        if loaded.status == "invalidated":
+            return _emit_session_error(
+                f"Scan session '{req_sid}' has been invalidated. "
+                "Please run a fresh scan with --scan.",
+                requested_ids[0],
+            )
+
+        if loaded.status != "active" or is_session_expired(loaded):
+            return _emit_session_error(
+                f"Scan session '{req_sid}' has expired (status='{loaded.status}'). "
+                "Please run a fresh scan with --scan.",
+                requested_ids[0],
+            )
+
+        for aid in requested_ids:
+            act, lookup_err = get_session_action(loaded, aid)
+            if act is None:
+                return _emit_session_error(
+                    f"{lookup_err or f'Action {aid!r} was not found in scan session {req_sid!r}.'} "
+                    "Please run a fresh scan with --scan.",
+                    aid,
+                )
+            selected_actions.append(act)
+
+        active_session = loaded
+        resolved_session_id = loaded.session_id
+        snapshot = loaded.snapshot
+        _emit_progress(
+            progress_stream,
+            f"Loaded scan session '{resolved_session_id}' (re-validating live before execution)...",
+        )
+    else:
+        latest_session: Optional[ScanSession] = None
+        try:
+            latest_session = load_latest_session(home_dir=home_dir)
+        except (ValueError, OSError):
+            latest_session = None
+
+        if (
+            latest_session is not None
+            and latest_session.status == "active"
+            and not is_session_expired(latest_session)
+        ):
+            matched_actions: List[ProposedAction] = []
+            for aid in requested_ids:
+                act, _ = get_session_action(latest_session, aid)
+                if act is None:
+                    matched_actions = []
+                    break
+                matched_actions.append(act)
+            if len(matched_actions) == len(requested_ids):
+                active_session = latest_session
+                resolved_session_id = latest_session.session_id
+                snapshot = latest_session.snapshot
+                selected_actions = matched_actions
+                _emit_progress(
+                    progress_stream,
+                    f"Using active scan session '{resolved_session_id}' "
+                    "(re-validating live before execution)...",
+                )
+
+        if active_session is None:
+            id_summary = (
+                f"'{requested_ids[0]}'"
+                if len(requested_ids) == 1
+                else f"{len(requested_ids)} actions"
+            )
+            _emit_progress(
+                progress_stream,
+                f"Running fresh read-only scan to locate planned action {id_summary}...",
+            )
+            diagnostics = run_diagnostics(
+                include_vendor_probes=include_vendor_probes,
+                dry_run=True,
+                home_dir=home_dir,
+                progress_stream=progress_stream,
+                mode=mode,
+                max_workers=max_workers,
+                use_cache=use_cache,
+            )
+            snapshot = diagnostics["snapshot"]
+            actions_by_id = {act.id: act for act in diagnostics["planned_actions"]}
+            missing_ids = [aid for aid in requested_ids if aid not in actions_by_id]
+            if missing_ids:
+                if len(requested_ids) == 1:
+                    err = (
+                        f"Action ID '{missing_ids[0]}' was not found among current planned actionable "
+                        "proposals (it may be invalid, stale, or not actionable/blocked). "
+                        "Run with --actions to view current Action IDs."
+                    )
+                else:
+                    missing_str = ", ".join(missing_ids)
+                    err = (
+                        f"Action ID(s) not found among current planned actionable proposals: "
+                        f"{missing_str}. Run with --actions to view current Action IDs."
+                    )
+                _emit_cli_error(
+                    err,
+                    as_json=as_json,
+                    extra={
+                        "dry_run": dry_run,
+                        "action_id": missing_ids[0],
+                        "action_ids": requested_ids,
+                        "missing_action_ids": missing_ids,
+                        "message": err,
+                    },
+                )
+                return 1
+            selected_actions = [actions_by_id[aid] for aid in requested_ids]
+
+    use_live_check = True if live_process_check is None else bool(live_process_check)
+    is_single = len(selected_actions) == 1
+
+    # Always re-validate every selected action live before preview or execution.
+    validated_items: List[Tuple[ProposedAction, ValidationResult, ActionResult, str]] = []
+    for action in selected_actions:
+        validation = validate_action(
+            action,
+            snapshot=snapshot,
+            home_dir=home_dir,
+            live_process_check=use_live_check,
+        )
+        preview_result = _build_preview_result(action, validation, home_dir=home_dir)
+        preview_text = format_dry_run_preview(action, validation, home_dir=home_dir)
+        validated_items.append((action, validation, preview_result, preview_text))
+
+    blocked_items = [item for item in validated_items if not item[1].valid]
+    if blocked_items:
+        if is_single:
+            action, _, preview_result, preview_text = validated_items[0]
+            if as_json:
+                payload = preview_result.to_dict()
+                if resolved_session_id is not None:
+                    payload["session_id"] = resolved_session_id
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print_header("ACTION EXECUTION BLOCKED (NO FILES MODIFIED)")
+                print(preview_text)
+                print(
+                    f"\n  Action '{action.id}' failed pre-execution validation and was not executed."
+                )
+        else:
+            if as_json:
+                payload = {
+                    "success": False,
+                    "dry_run": True,
+                    "executed": False,
+                    "cancelled": False,
+                    "total_count": len(validated_items),
+                    "succeeded_count": 0,
+                    "failed_count": len(blocked_items),
+                    "blocked_count": len(blocked_items),
+                    "results": [item[2].to_dict() for item in validated_items],
+                    "error": (
+                        f"{len(blocked_items)} of {len(validated_items)} action(s) failed "
+                        "pre-execution validation; no actions were executed."
+                    ),
+                }
+                if resolved_session_id is not None:
+                    payload["session_id"] = resolved_session_id
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print_header("ACTION EXECUTION BLOCKED (NO FILES MODIFIED)")
+                for idx, (act, _, _, ptext) in enumerate(validated_items, 1):
+                    print(f"  {idx}. [{act.id}]")
+                    for line in ptext.splitlines():
+                        print(f"     {line}")
+                    print()
+                print(
+                    f"  {len(blocked_items)} of {len(validated_items)} action(s) failed "
+                    "pre-execution validation; 0 actions were executed."
+                )
         return 1
 
-    if not as_json:
-        print_header("PLANNED ACTION PREVIEW")
-        print(preview_text)
-    elif not dry_run and not assume_yes:
-        # Keep stdout reserved for JSON while still showing the user what they are confirming.
-        sys.stderr.write(f"{preview_text}\n")
-        sys.stderr.flush()
+    if is_single:
+        action, _, preview_result, preview_text = validated_items[0]
+        if not as_json:
+            print_header("PLANNED ACTION PREVIEW")
+            print(preview_text)
+        elif not dry_run and not assume_yes:
+            # Keep stdout reserved for JSON while still showing the user what they are confirming.
+            sys.stderr.write(f"{preview_text}\n")
+            sys.stderr.flush()
+    else:
+        if not as_json:
+            print_header(f"PLANNED ACTIONS PREVIEW ({len(validated_items)} ACTIONS)")
+            for idx, (act, _, _, ptext) in enumerate(validated_items, 1):
+                print(f"  {idx}. [{act.id}]")
+                for line in ptext.splitlines():
+                    print(f"     {line}")
+                print()
+        elif not dry_run and not assume_yes:
+            for idx, (act, _, _, ptext) in enumerate(validated_items, 1):
+                sys.stderr.write(f"{idx}. [{act.id}]\n{ptext}\n")
+            sys.stderr.flush()
 
     if dry_run:
-        if as_json:
-            print(json.dumps(preview_result.to_dict(), indent=2, default=str))
+        if is_single:
+            _, _, preview_result, _ = validated_items[0]
+            if as_json:
+                payload = preview_result.to_dict()
+                if resolved_session_id is not None:
+                    payload["session_id"] = resolved_session_id
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print(
+                    "\n  Dry-run only — action was NOT executed "
+                    "(0 files modified, 0 commands executed)."
+                )
         else:
-            print("\n  Dry-run only — action was NOT executed (0 files modified, 0 commands executed).")
+            if as_json:
+                payload = {
+                    "success": True,
+                    "dry_run": True,
+                    "executed": False,
+                    "cancelled": False,
+                    "total_count": len(validated_items),
+                    "succeeded_count": len(validated_items),
+                    "failed_count": 0,
+                    "results": [item[2].to_dict() for item in validated_items],
+                }
+                if resolved_session_id is not None:
+                    payload["session_id"] = resolved_session_id
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print(
+                    f"\n  Dry-run only — {len(validated_items)} action(s) were NOT executed "
+                    "(0 files modified, 0 commands executed)."
+                )
         return 0
 
+    has_irreversible = any(
+        (not act.reversible) or act.action_type == "native_cleanup"
+        for act, _, _, _ in validated_items
+    )
+
     if not assume_yes:
-        prompt = "Type 'yes' to execute this action: "
+        if has_irreversible:
+            warning_banner = "[WARNING: IRREVERSIBLE VENDOR-NATIVE CLEANUP — CANNOT BE UNDONE]"
+            if as_json:
+                sys.stderr.write(f"\n{warning_banner}\n")
+                sys.stderr.flush()
+            else:
+                print(f"\n  {warning_banner}")
+            prompt = "Type 'yes' to execute (includes irreversible vendor cleanup): "
+        elif is_single:
+            prompt = "Type 'yes' to execute this action: "
+        else:
+            prompt = f"Type 'yes' to execute {len(validated_items)} actions: "
+
         try:
             if as_json and input_fn is input:
                 sys.stderr.write(prompt)
@@ -998,78 +1353,177 @@ def handle_execute_command(
         if not isinstance(response, str) or response.strip().lower() != "yes":
             cancel_msg = "Execution cancelled by user (0 files modified, 0 commands executed)."
             if as_json:
-                print(
-                    json.dumps(
-                        {
-                            "success": False,
-                            "cancelled": True,
-                            "dry_run": False,
-                            "action_id": action.id,
-                            "action_type": action.action_type,
-                            "target": action.target,
-                            "message": cancel_msg,
-                            "error": None,
-                        },
-                        indent=2,
-                        default=str,
-                    )
-                )
+                if is_single:
+                    action = validated_items[0][0]
+                    cancel_payload: Dict[str, Any] = {
+                        "success": False,
+                        "cancelled": True,
+                        "executed": False,
+                        "dry_run": False,
+                        "action_id": action.id,
+                        "action_type": action.action_type,
+                        "target": action.target,
+                        "message": cancel_msg,
+                        "error": None,
+                    }
+                else:
+                    cancel_payload = {
+                        "success": False,
+                        "cancelled": True,
+                        "executed": False,
+                        "dry_run": False,
+                        "total_count": len(validated_items),
+                        "succeeded_count": 0,
+                        "failed_count": 0,
+                        "action_ids": [item[0].id for item in validated_items],
+                        "results": [],
+                        "message": cancel_msg,
+                        "error": None,
+                    }
+                if resolved_session_id is not None:
+                    cancel_payload["session_id"] = resolved_session_id
+                print(json.dumps(cancel_payload, indent=2, default=str))
             else:
                 print(f"\n  {cancel_msg}")
             return 1
 
-    result = execute_action(
-        action,
-        dry_run=False,
-        snapshot=diagnostics["snapshot"],
-        home_dir=home_dir,
-        history_path=history_path,
-    )
+    executed_items: List[Tuple[ProposedAction, ActionResult, Optional[str]]] = []
+    for action, _, _, _ in validated_items:
+        result = execute_action(
+            action,
+            dry_run=False,
+            snapshot=snapshot,
+            home_dir=home_dir,
+            history_path=history_path,
+            live_process_check=use_live_check,
+        )
 
-    history_id: Optional[str] = None
-    if result.success:
-        try:
-            rec = get_record_by_id(action.id, history_path=history_path, home_dir=home_dir)
-            if (
-                isinstance(rec, dict)
-                and rec.get("action_id") == action.id
-                and rec.get("undone") is False
-                and rec.get("new_path") == result.new_path
-                and isinstance(rec.get("id"), str)
-                and rec["id"].strip()
-            ):
-                history_id = rec["id"]
-        except (ValueError, OSError):
-            history_id = None
+        history_id: Optional[str] = None
+        if result.success:
+            try:
+                rec = get_record_by_id(action.id, history_path=history_path, home_dir=home_dir)
+                if (
+                    isinstance(rec, dict)
+                    and rec.get("action_id") == action.id
+                    and rec.get("undone") is False
+                    and rec.get("new_path") == result.new_path
+                    and isinstance(rec.get("id"), str)
+                    and rec["id"].strip()
+                ):
+                    history_id = rec["id"]
+            except (ValueError, OSError):
+                history_id = None
 
-    undo_ref = history_id or result.action_id
+        if resolved_session_id is not None:
+            try:
+                session_rec = result.to_dict()
+                if history_id is not None:
+                    session_rec["history_id"] = history_id
+                record_session_execution(
+                    resolved_session_id,
+                    session_rec,
+                    home_dir=home_dir,
+                )
+            except (OSError, ValueError) as exc:
+                _emit_progress(
+                    progress_stream,
+                    f"Warning: unable to record execution in session '{resolved_session_id}': {exc}",
+                )
 
-    if as_json:
-        payload = result.to_dict()
+        executed_items.append((action, result, history_id))
+
+    if is_single:
+        action, result, history_id = executed_items[0]
+        undo_ref = history_id or result.action_id
+
+        if as_json:
+            payload = result.to_dict()
+            payload["executed"] = True
+            payload["cancelled"] = False
+            payload["action"] = action.to_dict()
+            payload["result"] = result.to_dict()
+            if history_id is not None:
+                payload["history_id"] = history_id
+            if resolved_session_id is not None:
+                payload["session_id"] = resolved_session_id
+            print(json.dumps(payload, indent=2, default=str))
+            return 0 if result.success else 1
+
+        print_header("ACTION EXECUTION RESULT")
+        print(f"  Status:     {'SUCCESS' if result.success else 'FAILED'}")
+        if resolved_session_id is not None:
+            print(f"  Session ID: {resolved_session_id}")
+        print(f"  Action ID:  {result.action_id}")
         if history_id is not None:
-            payload["history_id"] = history_id
-        print(json.dumps(payload, indent=2, default=str))
+            print(f"  History ID: {history_id}")
+        print(f"  Action:     {result.action_type}")
+        print(f"  Target:     {result.target}")
+        if result.original_path:
+            print(f"  From:       {result.original_path}")
+        if result.new_path:
+            print(f"  To:         {result.new_path}")
+        print(f"  Reversible: {result.reversible}")
+        print(f"  Message:    {result.message}")
+        if result.error:
+            print(f"  Error:      {result.error}")
+        if result.success and result.reversible:
+            print(f"  Tip: undo with: python main.py --undo {undo_ref}")
+
         return 0 if result.success else 1
 
-    print_header("ACTION EXECUTION RESULT")
-    print(f"  Status:     {'SUCCESS' if result.success else 'FAILED'}")
-    print(f"  Action ID:  {result.action_id}")
-    if history_id is not None:
-        print(f"  History ID: {history_id}")
-    print(f"  Action:     {result.action_type}")
-    print(f"  Target:     {result.target}")
-    if result.original_path:
-        print(f"  From:       {result.original_path}")
-    if result.new_path:
-        print(f"  To:         {result.new_path}")
-    print(f"  Reversible: {result.reversible}")
-    print(f"  Message:    {result.message}")
-    if result.error:
-        print(f"  Error:      {result.error}")
-    if result.success and result.reversible:
-        print(f"  Tip: undo with: python main.py --undo {undo_ref}")
+    succeeded_count = sum(1 for _, res, _ in executed_items if res.success)
+    failed_count = len(executed_items) - succeeded_count
+    all_succeeded = failed_count == 0
 
-    return 0 if result.success else 1
+    if as_json:
+        results_list: List[Dict[str, Any]] = []
+        for _, res, hid in executed_items:
+            entry = res.to_dict()
+            if hid is not None:
+                entry["history_id"] = hid
+            results_list.append(entry)
+        payload = {
+            "success": all_succeeded,
+            "dry_run": False,
+            "executed": True,
+            "cancelled": False,
+            "total_count": len(executed_items),
+            "succeeded_count": succeeded_count,
+            "failed_count": failed_count,
+            "results": results_list,
+        }
+        if resolved_session_id is not None:
+            payload["session_id"] = resolved_session_id
+        print(json.dumps(payload, indent=2, default=str))
+        return 0 if all_succeeded else 1
+
+    print_header(f"ACTION EXECUTION RESULTS ({succeeded_count}/{len(executed_items)} SUCCEEDED)")
+    if resolved_session_id is not None:
+        print(f"  Session ID: {resolved_session_id}\n")
+    for idx, (_, res, hid) in enumerate(executed_items, 1):
+        status = "SUCCESS" if res.success else "FAILED"
+        undo_ref = hid or res.action_id
+        print(f"  {idx}. [{status}] {res.action_type}  (Action ID: {res.action_id})")
+        if hid is not None:
+            print(f"     History ID: {hid}")
+        print(f"     Target:     {res.target}")
+        if res.original_path:
+            print(f"     From:       {res.original_path}")
+        if res.new_path:
+            print(f"     To:         {res.new_path}")
+        print(f"     Reversible: {res.reversible}")
+        print(f"     Message:    {res.message}")
+        if res.error:
+            print(f"     Error:      {res.error}")
+        if res.success and res.reversible:
+            print(f"     Tip: undo with: python main.py --undo {undo_ref}")
+        print()
+
+    print(
+        f"  Summary: {succeeded_count} succeeded, {failed_count} failed "
+        f"out of {len(executed_items)} action(s)."
+    )
+    return 0 if all_succeeded else 1
 
 
 def render_dry_run_preview(
@@ -1459,6 +1913,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_undo = args.undo is not None
     has_undo_last = bool(args.undo_last)
     has_history = bool(args.history)
+    has_recovery = bool(args.recovery)
+    has_session = args.session is not None
 
     # Refuse conflicting scan mode or invalid worker flags cleanly.
     if args.quick and args.deep:
@@ -1477,6 +1933,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scan_mode = "quick" if args.quick else "deep"
     max_workers = args.workers
     use_cache = not args.no_cache
+    save_session = not args.no_session
 
     # Refuse conflicting primary action modes cleanly.
     if has_execute and (has_undo or has_undo_last):
@@ -1497,12 +1954,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             as_json=args.json,
         )
         return 1
+    if has_recovery and (has_execute or has_undo or has_undo_last or has_history):
+        _emit_cli_error(
+            "Cannot combine --recovery with --execute, --undo, --undo-last, or --history.",
+            as_json=args.json,
+        )
+        return 1
+    if has_session and (has_history or has_recovery or has_undo or has_undo_last):
+        _emit_cli_error(
+            "Cannot combine --session with --history, --recovery, --undo, or --undo-last.",
+            as_json=args.json,
+        )
+        return 1
 
     # Read-only history view (skips full system scan).
     if has_history:
         return handle_history_command(
             as_json=args.json,
             show_all=args.all,
+        )
+
+    # Read-only recovery & undo-retained storage summary (skips full system scan).
+    if has_recovery:
+        return handle_recovery_command(
+            as_json=args.json,
         )
 
     # Opt-in undo/restore modes (skip full system scan; support --dry-run and --json).
@@ -1519,10 +1994,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             as_json=args.json,
         )
 
-    # Opt-in single-action execution mode (fresh scan + confirmation unless --yes / --dry-run).
+    # Opt-in execution mode (uses saved session or fresh scan + live re-validation).
     if has_execute:
         return handle_execute_command(
-            action_id=args.execute,
+            action_ids=args.execute,
             dry_run=args.dry_run,
             assume_yes=args.yes,
             as_json=args.json,
@@ -1530,6 +2005,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mode=scan_mode,
             max_workers=max_workers,
             use_cache=use_cache,
+            session_id=args.session,
         )
 
     # Emit stage progress to stderr so stdout remains clean for terminal or --json output.
@@ -1546,8 +2022,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_workers=max_workers,
             use_cache=use_cache,
         )
+        saved_session_id = (
+            _persist_scan_session(diagnostics, progress_stream=progress_stream)
+            if save_session
+            else None
+        )
         if args.json or args.output:
-            actions_payload = {
+            actions_payload: Dict[str, Any] = {
                 "timestamp": diagnostics["snapshot"].get("timestamp"),
                 "scan_mode": scan_mode,
                 "planned_actions": [
@@ -1559,6 +2040,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     for r in diagnostics["dry_run_results"]
                 ],
             }
+            if saved_session_id is not None:
+                actions_payload["session_id"] = saved_session_id
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as fp:
                     json.dump(actions_payload, fp, indent=2, default=str)
@@ -1579,6 +2062,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 diagnostics["planned_actions"],
                 dry_run_entries=diagnostics["dry_run_entries"],
             )
+        if saved_session_id is not None:
+            print(
+                f"Session ID: {saved_session_id} "
+                f"(valid 30m — use with --execute <action_id> --session {saved_session_id})"
+            )
         return 0
 
     _emit_progress(
@@ -1593,6 +2081,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode=scan_mode,
         max_workers=max_workers,
         use_cache=use_cache,
+    )
+    saved_session_id = (
+        _persist_scan_session(diagnostics, progress_stream=progress_stream)
+        if save_session
+        else None
     )
 
     if args.json or args.output:
@@ -1625,6 +2118,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         render_planned_actions(
             diagnostics["planned_actions"],
             diagnostics["dry_run_entries"],
+        )
+    if saved_session_id is not None:
+        print(
+            f"Session ID: {saved_session_id} "
+            f"(valid 30m — use with --execute <action_id> --session {saved_session_id})"
         )
     return 0
 

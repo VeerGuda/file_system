@@ -652,7 +652,7 @@ def test_build_parser_option2_flags():
     assert parsed.history is True
     assert parsed.undo_last is True
     assert parsed.undo == "hist-123"
-    assert parsed.execute == "act-456"
+    assert parsed.execute == ["act-456"]
     assert parsed.yes is True
 
 
@@ -667,7 +667,7 @@ def test_cli_actions_readonly_text_and_json(tmp_path, monkeypatch, capsys):
     expected_move_id = _get_planned_move_action_id(home, snap)
 
     # 1. Text mode
-    rc = cli.main(["--actions", "--no-vendor-probes"])
+    rc = cli.main(["--actions", "--no-vendor-probes", "--no-session"])
     assert rc == 0
     captured = capsys.readouterr()
     assert "PLANNED SAFE ACTIONS (READ-ONLY — NO FILES MODIFIED)" in captured.out
@@ -676,7 +676,7 @@ def test_cli_actions_readonly_text_and_json(tmp_path, monkeypatch, capsys):
     assert "(0 files modified, 0 commands executed)." in captured.out
 
     # 2. JSON mode
-    rc_json = cli.main(["--actions", "--json", "--no-vendor-probes"])
+    rc_json = cli.main(["--actions", "--json", "--no-vendor-probes", "--no-session"])
     assert rc_json == 0
     captured_json = capsys.readouterr()
     payload = json.loads(captured_json.out)
@@ -1138,6 +1138,404 @@ def test_cli_execute_yes_json_non_interactive(tmp_path, monkeypatch, capsys):
     ],
 )
 def test_cli_conflicting_primary_flags_return_1_without_scanning(
+    tmp_path, monkeypatch, capsys, argv
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called on conflicting CLI flags")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    rc = cli.main(argv)
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+
+    rc_json = cli.main([*argv, "--json"])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert payload["error"]
+
+
+# ===========================================================================
+# Milestone 3 CLI: ScanSession, Multi-Action Execute, TOCTOU, Irreversible
+# Warning, --recovery, Incomplete Journal Warning, New Flag Conflicts
+# ===========================================================================
+
+
+def test_cli_scan_and_actions_save_session_vs_no_session(tmp_path, monkeypatch, capsys):
+    from models.scan_session import load_scan_session
+
+    home, snap, _, _, _ = _setup_isolated_cli_env(tmp_path, monkeypatch)
+
+    # 1. --scan (text) prints Session ID and persists session
+    rc = cli.main(["--scan", "--no-vendor-probes"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Session ID: sess-" in out
+    sid_line = next(line for line in out.splitlines() if line.startswith("Session ID: "))
+    sid = sid_line.split()[2]
+    loaded = load_scan_session(sid, home_dir=str(home))
+    assert loaded.session_id == sid
+    assert len(loaded.proposed_actions) >= 2
+
+    # 2. --actions --json includes session_id
+    rc_act = cli.main(["--actions", "--json", "--no-vendor-probes"])
+    assert rc_act == 0
+    act_payload = json.loads(capsys.readouterr().out)
+    assert act_payload["session_id"].startswith("sess-")
+    assert load_scan_session(act_payload["session_id"], home_dir=str(home)).session_id == act_payload["session_id"]
+
+    # 3. --scan --json --no-session omits session_id and creates no new session in a fresh home
+    home2 = tmp_path / "fake_home_nosess"
+    home2.mkdir()
+    snap2, _, _, _ = _make_local_snapshot(home2)
+    monkeypatch.setenv("HOME", str(home2))
+    monkeypatch.setattr(cli, "build_snapshot", lambda: snap2)
+
+    rc_ns = cli.main(["--scan", "--json", "--no-vendor-probes", "--no-session"])
+    assert rc_ns == 0
+    ns_payload = json.loads(capsys.readouterr().out)
+    assert "session_id" not in ns_payload
+    assert not (home2 / ".file_cleanup").exists()
+
+
+def test_cli_multi_action_execute_from_saved_session_skips_scan_and_blocks_on_failure(
+    tmp_path, monkeypatch, capsys
+):
+    from models.scan_session import create_scan_session, load_scan_session, save_scan_session
+
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    snap, dmg, orphan_cache, _ = _make_local_snapshot(home)
+    monkeypatch.setenv("HOME", str(home))
+
+    # Ensure build_snapshot is NEVER called when executing from a saved session
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called when --session is used")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+    monkeypatch.setattr("System_Inspector.processes.get_processes", lambda: [])
+
+    act1 = ProposedAction(
+        id="act-batch-1",
+        action_type="move_to_trash",
+        target=str(dmg),
+        source_recommendation_id="rec-1",
+    )
+    act2 = ProposedAction(
+        id="act-batch-2",
+        action_type="clear_cache",
+        target=str(orphan_cache),
+        source_recommendation_id="rec-2",
+    )
+    session = create_scan_session(snap, [], [act1, act2])
+    save_scan_session(session, home_dir=str(home))
+
+    # 1. If one action fails validation, entire batch is blocked with ZERO mutations
+    missing_target = home / "Downloads" / "vanished.dmg"
+    act_bad = ProposedAction(
+        id="act-batch-bad",
+        action_type="move_to_trash",
+        target=str(missing_target),
+        source_recommendation_id="rec-bad",
+    )
+    bad_session = create_scan_session(snap, [], [act1, act_bad])
+    save_scan_session(bad_session, home_dir=str(home))
+
+    rc_blocked = cli.main([
+        "--execute",
+        "act-batch-1",
+        "act-batch-bad",
+        "--session",
+        bad_session.session_id,
+        "--yes",
+        "--json",
+    ])
+    assert rc_blocked == 1
+    blocked_payload = json.loads(capsys.readouterr().out)
+    assert blocked_payload["success"] is False
+    assert blocked_payload["executed"] is False
+    assert blocked_payload["blocked_count"] == 1
+    assert dmg.exists()
+    assert not (home / ".Trash").exists()
+
+    # 2. Valid multi-action batch executes both and records results in session
+    rc_ok = cli.main([
+        "--execute",
+        "act-batch-1",
+        "act-batch-2",
+        "--session",
+        session.session_id,
+        "--yes",
+        "--json",
+    ])
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["success"] is True
+    assert ok_payload["total_count"] == 2
+    assert ok_payload["succeeded_count"] == 2
+    assert ok_payload["failed_count"] == 0
+    assert ok_payload["session_id"] == session.session_id
+    assert not dmg.exists()
+    assert not orphan_cache.exists()
+
+    reloaded = load_scan_session(session.session_id, home_dir=str(home))
+    assert len(reloaded.execution_results) == 2
+    assert [r["action_id"] for r in reloaded.execution_results] == ["act-batch-1", "act-batch-2"]
+
+
+def test_cli_execute_toctou_app_reopened_at_confirmation_prompt_caught_under_lock(
+    tmp_path, monkeypatch, capsys
+):
+    from models.scan_session import create_scan_session, save_scan_session
+
+    home = tmp_path / "fake_home"
+    cache_dir = home / "Library" / "Caches" / "com.tinyspeck.slackmacgap"
+    cache_dir.mkdir(parents=True)
+    cache_file = cache_dir / "data.bin"
+    cache_file.write_bytes(b"slack-cache-bytes")
+    monkeypatch.setenv("HOME", str(home))
+
+    snap = {
+        "timestamp": "2026-06-01T12:00:00Z",
+        "processes": [],
+        "grouped_apps": [],
+        "applications": [
+            {
+                "name": "Slack",
+                "bundle_id": "com.tinyspeck.slackmacgap",
+                "path": "/Applications/Slack.app",
+            }
+        ],
+        "application_inventory": [
+            {
+                "name": "Slack",
+                "bundle_id": "com.tinyspeck.slackmacgap",
+                "path": "/Applications/Slack.app",
+                "running": False,
+                "installed": True,
+            }
+        ],
+        "startup_entries": [],
+    }
+    act = ProposedAction(
+        id="act-slack-toctou",
+        action_type="clear_cache",
+        target=str(cache_dir),
+        source_recommendation_id="rec-slack",
+        metadata={"source": "Slack", "bundle_id": "com.tinyspeck.slackmacgap"},
+    )
+    session = create_scan_session(snap, [], [act])
+    save_scan_session(session, home_dir=str(home))
+
+    live_state = {"processes": []}
+    monkeypatch.setattr(
+        "System_Inspector.processes.get_processes",
+        lambda: list(live_state["processes"]),
+    )
+
+    # App is closed during preview; user reopens Slack while sitting at confirmation prompt
+    def prompt_and_reopen_app(prompt_text: str) -> str:
+        assert "Type 'yes'" in prompt_text
+        live_state["processes"] = [
+            {
+                "pid": 9999,
+                "ppid": 1,
+                "cpu": 1.0,
+                "mem": 2.0,
+                "command": "/Applications/Slack.app/Contents/MacOS/Slack",
+            }
+        ]
+        return "yes"
+
+    rc = cli.handle_execute_command(
+        action_ids=["act-slack-toctou"],
+        dry_run=False,
+        assume_yes=False,
+        as_json=False,
+        home_dir=str(home),
+        input_fn=prompt_and_reopen_app,
+        session_id=session.session_id,
+        live_process_check=True,
+    )
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "Status:     FAILED" in out
+    assert "Slack" in out
+    assert cache_dir.is_dir()
+    assert cache_file.read_bytes() == b"slack-cache-bytes"
+    assert not (home / ".file_cleanup" / "cache_backup").exists()
+
+
+def test_cli_execute_irreversible_native_cleanup_warning_text_and_json(
+    tmp_path, monkeypatch, capsys
+):
+    from models.scan_session import create_scan_session, save_scan_session
+
+    home = tmp_path / "fake_home"
+    pip_cache = home / "Library" / "Caches" / "pip"
+    pip_cache.mkdir(parents=True)
+    (pip_cache / "wheel.whl").write_bytes(b"wheel")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("System_Inspector.processes.get_processes", lambda: [])
+
+    act = ProposedAction(
+        id="act-pip-native",
+        action_type="native_cleanup",
+        target=str(pip_cache),
+        source_recommendation_id="rec-pip",
+        risk="low",
+        reversible=False,
+        metadata={
+            "native_cleanup_id": "pip_cache_purge",
+            "planned_command": ["pip3", "cache", "purge"],
+        },
+    )
+    session = create_scan_session({"timestamp": "2026-06-01T12:00:00Z"}, [], [act])
+    save_scan_session(session, home_dir=str(home))
+
+    # 1. Text mode: warning banner and irreversible prompt shown, cancel with 'no'
+    seen_prompts = []
+
+    def cancel_prompt(p: str) -> str:
+        seen_prompts.append(p)
+        return "no"
+
+    rc_text = cli.handle_execute_command(
+        action_ids=["act-pip-native"],
+        dry_run=False,
+        assume_yes=False,
+        as_json=False,
+        home_dir=str(home),
+        input_fn=cancel_prompt,
+        session_id=session.session_id,
+    )
+    assert rc_text == 1
+    out_text = capsys.readouterr().out
+    assert "[WARNING: IRREVERSIBLE VENDOR-NATIVE CLEANUP — CANNOT BE UNDONE]" in out_text
+    assert seen_prompts[-1] == "Type 'yes' to execute (includes irreversible vendor cleanup): "
+
+    # 2. JSON mode: warning banner and prompt go to stderr, stdout remains valid JSON
+    monkeypatch.setattr(sys, "stdin", io.StringIO("no\n"))
+    rc_json = cli.handle_execute_command(
+        action_ids=["act-pip-native"],
+        dry_run=False,
+        assume_yes=False,
+        as_json=True,
+        home_dir=str(home),
+        session_id=session.session_id,
+    )
+    assert rc_json == 1
+    cap = capsys.readouterr()
+    assert "[WARNING: IRREVERSIBLE VENDOR-NATIVE CLEANUP — CANNOT BE UNDONE]" in cap.err
+    assert "Type 'yes' to execute (includes irreversible vendor cleanup):" in cap.err
+    payload = json.loads(cap.out)
+    assert payload["cancelled"] is True
+    assert payload["success"] is False
+
+
+def test_cli_recovery_readonly_skips_scan_and_returns_1_on_corrupt_history(
+    tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan():
+        raise AssertionError("build_snapshot must NOT be called by --recovery")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    # 1. Empty home -> text and JSON succeed with exit 0 and create nothing
+    rc = cli.main(["--recovery"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "=== Recovery & Retained Storage Summary ===" in out
+    assert not (home / ".file_cleanup").exists()
+
+    rc_json = cli.main(["--recovery", "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["errors"] == []
+    assert payload["totals"]["total_retained_bytes"] == 0
+    assert not (home / ".file_cleanup").exists()
+
+    # 2. Corrupt history -> returns exit 1 and surfaces error
+    hist_file = get_history_path(home_dir=str(home))
+    os.makedirs(os.path.dirname(hist_file), exist_ok=True)
+    with open(hist_file, "w", encoding="utf-8") as fh:
+        fh.write("{corrupt")
+
+    rc_err = cli.main(["--recovery"])
+    assert rc_err == 1
+    out_err = capsys.readouterr().out
+    assert "WARNING: Recovery Issues Detected" in out_err
+    assert "[ERROR]" in out_err
+
+    rc_err_json = cli.main(["--recovery", "--json"])
+    assert rc_err_json == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert len(err_payload["errors"]) >= 1
+
+
+def test_cli_history_displays_incomplete_journal_warning_banner(tmp_path, monkeypatch, capsys):
+    from Actions.history import begin_journal_entry
+
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "build_snapshot", lambda: (_ for _ in ()).throw(AssertionError("no scan")))
+
+    begin_journal_entry(
+        {
+            "action_id": "act-stuck-1",
+            "timestamp": "2026-06-01T12:00:00Z",
+            "action_type": "move_to_trash",
+            "target": str(home / "Downloads" / "stuck.dmg"),
+            "original_path": str(home / "Downloads" / "stuck.dmg"),
+            "new_path": None,
+            "success": False,
+            "reversible": False,
+            "undone": False,
+            "undone_at": None,
+            "source_recommendation_id": "rec-1",
+            "message": "Executing",
+            "error": None,
+        },
+        state="executing",
+        home_dir=str(home),
+    )
+
+    rc = cli.main(["--history"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[WARNING] 1 incomplete/recovery-required journal entry(ies) detected" in out
+    assert "--recovery" in out
+
+    rc_json = cli.main(["--history", "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["incomplete_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--recovery", "--execute", "act-1"],
+        ["--recovery", "--history"],
+        ["--recovery", "--undo", "hist-1"],
+        ["--recovery", "--undo-last"],
+        ["--session", "sess-1", "--history"],
+        ["--session", "sess-1", "--recovery"],
+        ["--session", "sess-1", "--undo", "hist-1"],
+        ["--session", "sess-1", "--undo-last"],
+    ],
+)
+def test_cli_milestone3_conflicting_flags_return_1_without_scanning(
     tmp_path, monkeypatch, capsys, argv
 ):
     home = tmp_path / "fake_home"

@@ -8,14 +8,16 @@ action-type allowlists, privilege boundaries, registered native recipes,
 centralized path protection, symlink guards, location allowlists, metadata
 freshness (staleness), and running application state.
 
-Performs zero filesystem mutations and zero subprocess calls.
+Performs zero filesystem mutations; only invokes a targeted read-only process
+check when `live_process_check=True`.
 """
 
 import math
 import os
 import re
 import stat
-from typing import Any, Dict, Optional, Tuple
+import subprocess
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from Actions.models import ProposedAction, ValidationResult
 from Analysis.classify import _lookup_owner, build_ownership_index
@@ -330,11 +332,66 @@ def _find_running_owner_label(
     return None
 
 
+def _normalize_live_processes(raw_processes: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_processes, list):
+        return []
+    normalized: List[Dict[str, Any]] = []
+    for proc in raw_processes:
+        if not isinstance(proc, dict):
+            continue
+        cmd = proc.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
+        normalized.append({
+            "pid": proc.get("pid", 0),
+            "ppid": proc.get("ppid", 0),
+            "cpu": float(proc.get("cpu", 0.0) or 0.0),
+            "mem": float(proc.get("mem", 0.0) or 0.0),
+            "command": cmd,
+        })
+    return normalized
+
+
+def _build_live_running_snapshot(
+    snapshot: Optional[Dict[str, Any]],
+    live_processes: List[Dict[str, Any]],
+    grouped_apps: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {
+        "processes": live_processes,
+        "grouped_apps": grouped_apps,
+    }
+    if isinstance(snapshot, dict):
+        if "applications" in snapshot:
+            merged["applications"] = snapshot["applications"]
+        if isinstance(snapshot.get("application_inventory"), list):
+            inv_copy: List[Dict[str, Any]] = []
+            for item in snapshot["application_inventory"]:
+                if isinstance(item, dict):
+                    entry = dict(item)
+                    entry["running"] = False
+                    inv_copy.append(entry)
+            merged["application_inventory"] = inv_copy
+        if isinstance(snapshot.get("startup_entries"), list):
+            startup_copy: List[Dict[str, Any]] = []
+            for entry in snapshot["startup_entries"]:
+                if isinstance(entry, dict):
+                    item = dict(entry)
+                    item["running"] = False
+                    item["is_running"] = False
+                    item["pid"] = None
+                    startup_copy.append(item)
+            merged["startup_entries"] = startup_copy
+    return merged
+
+
 def validate_action(
     action: ProposedAction,
     snapshot: Optional[Dict[str, Any]] = None,
     home_dir: Optional[str] = None,
     allow_admin: bool = False,
+    live_process_check: bool = False,
+    process_collector: Optional[Callable[[], List[Dict[str, Any]]]] = None,
 ) -> ValidationResult:
     """
     Validate a ProposedAction immediately prior to preview or execution.
@@ -485,22 +542,43 @@ def validate_action(
     requires_app_stopped = action.action_type == "clear_cache" or (
         recipe is not None and recipe.requires_app_stopped
     )
-    if requires_app_stopped and isinstance(snapshot, dict):
-        running_label = _find_running_owner_label(
-            action,
-            snapshot,
-            target_path=None if is_virtual else target_path,
+    if requires_app_stopped:
+        effective_snapshot: Optional[Dict[str, Any]] = (
+            snapshot if isinstance(snapshot, dict) else None
         )
-        if running_label is not None:
-            checks["app_not_running"] = False
-            return ValidationResult(
-                valid=False,
-                reason=(
-                    f"Owning application '{running_label}' is currently running; "
-                    "close it before cleaning"
-                ),
-                checks=checks,
+        if live_process_check:
+            from System_Inspector.processes import get_processes, group_by_application
+
+            collector = process_collector or get_processes
+            try:
+                raw_live_processes = collector()
+                live_processes = _normalize_live_processes(raw_live_processes)
+                grouped_apps = group_by_application(live_processes)
+                effective_snapshot = _build_live_running_snapshot(
+                    effective_snapshot,
+                    live_processes,
+                    grouped_apps,
+                )
+                checks["live_process_check"] = True
+            except (OSError, subprocess.SubprocessError):
+                checks["live_process_check"] = False
+
+        if isinstance(effective_snapshot, dict):
+            running_label = _find_running_owner_label(
+                action,
+                effective_snapshot,
+                target_path=None if is_virtual else target_path,
             )
+            if running_label is not None:
+                checks["app_not_running"] = False
+                return ValidationResult(
+                    valid=False,
+                    reason=(
+                        f"Owning application '{running_label}' is currently running; "
+                        "close it before cleaning"
+                    ),
+                    checks=checks,
+                )
     checks["app_not_running"] = True
 
     return ValidationResult(valid=True, reason=None, checks=checks)
