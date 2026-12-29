@@ -1,3 +1,4 @@
+import math
 import os
 from models.recommendation import create_recommendation, sort_recommendations
 
@@ -211,80 +212,209 @@ def analyze_rosetta_translation(snapshot):
 
 def analyze_os_security_posture(snapshot):
     """
-    Evaluates read-only OS security controls (SIP, Gatekeeper, FileVault, Firewall)
-    captured in snapshot['system']['security_posture'].
+    Evaluates read-only OS security controls (macOS SIP, Gatekeeper, FileVault,
+    Firewall; Windows Defender, Firewall, BitLocker, UAC) captured in
+    snapshot['system']['security_posture'], plus any reported Windows Defender
+    detections in snapshot['defender_detections'].
     """
     posture = snapshot.get("system", {}).get("security_posture")
-    if not isinstance(posture, dict) or not posture:
-        return []
-
-    def _norm(key):
-        val = posture.get(key)
-        return val.lower() if isinstance(val, str) else None
-
     findings = []
 
-    if _norm("sip") == "disabled":
+    if isinstance(posture, dict) and posture:
+        def _norm(key):
+            val = posture.get(key)
+            return val.lower() if isinstance(val, str) else None
+
+        # macOS posture checks
+        if _norm("sip") == "disabled":
+            findings.append(create_recommendation(
+                rec_id="sec-os-sip-disabled",
+                category="security",
+                severity="high",
+                finding_type="confirmed_problem",
+                title="System Integrity Protection (SIP) is Disabled",
+                reason=(
+                    "macOS System Integrity Protection (SIP) is currently disabled, "
+                    "leaving protected system files and processes modifiable."
+                ),
+                target="macOS SIP",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        if _norm("gatekeeper") == "disabled":
+            findings.append(create_recommendation(
+                rec_id="sec-os-gatekeeper-disabled",
+                category="security",
+                severity="high",
+                finding_type="confirmed_problem",
+                title="Gatekeeper App Verification is Disabled",
+                reason=(
+                    "macOS Gatekeeper assessment is disabled, allowing unverified applications "
+                    "to run without developer signature checks."
+                ),
+                target="macOS Gatekeeper",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        if _norm("filevault") == "off":
+            findings.append(create_recommendation(
+                rec_id="sec-os-filevault-off",
+                category="security",
+                severity="medium",
+                finding_type="suspected_cause",
+                title="FileVault Disk Encryption is Off",
+                reason=(
+                    "FileVault full-disk encryption is turned off, leaving local data "
+                    "unencrypted if the device is lost or stolen."
+                ),
+                target="macOS FileVault",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        if _norm("firewall") == "disabled":
+            findings.append(create_recommendation(
+                rec_id="sec-os-firewall-disabled",
+                category="security",
+                severity="low",
+                finding_type="observation",
+                title="macOS Application Firewall is Disabled",
+                reason=(
+                    "The built-in macOS Application Firewall is currently disabled. "
+                    "Enabling it can help restrict unsolicited incoming network connections."
+                ),
+                target="macOS Firewall",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        # Windows posture checks
+        if posture.get("defender_realtime") is False or posture.get("defender_enabled") is False:
+            findings.append(create_recommendation(
+                rec_id="sec-defender-disabled",
+                category="security",
+                severity="high",
+                finding_type="confirmed_problem",
+                title="Microsoft Defender Real-Time Protection is Disabled",
+                reason=(
+                    "Microsoft Defender antivirus or real-time protection is currently disabled, "
+                    "leaving the system without active built-in endpoint protection."
+                ),
+                target="Microsoft Defender",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        sig_age = posture.get("defender_signature_age_days")
+        if (
+            isinstance(sig_age, (int, float))
+            and not isinstance(sig_age, bool)
+            and math.isfinite(float(sig_age))
+            and sig_age >= 7
+        ):
+            findings.append(create_recommendation(
+                rec_id="sec-defender-signatures-stale",
+                category="security",
+                severity="medium",
+                finding_type="suspected_cause",
+                title="Microsoft Defender Signatures Are Outdated",
+                reason=(
+                    f"Microsoft Defender virus and threat definitions are {sig_age} day(s) old "
+                    "(threshold: 7 days). Updating definitions via Windows Security is recommended."
+                ),
+                target="Microsoft Defender",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        win_fw = _norm("windows_firewall")
+        if win_fw == "disabled":
+            findings.append(create_recommendation(
+                rec_id="sec-windows-firewall-disabled",
+                category="security",
+                severity="high",
+                finding_type="confirmed_problem",
+                title="Windows Defender Firewall is Disabled",
+                reason=(
+                    "Windows Defender Firewall is disabled across all network profiles, "
+                    "leaving the machine exposed to unsolicited incoming network traffic."
+                ),
+                target="Windows Firewall",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+        elif win_fw == "partial":
+            findings.append(create_recommendation(
+                rec_id="sec-windows-firewall-partial",
+                category="security",
+                severity="medium",
+                finding_type="suspected_cause",
+                title="Windows Defender Firewall is Partially Disabled",
+                reason=(
+                    "One or more Windows Defender Firewall profiles (Domain, Private, or Public) "
+                    "are disabled. Review firewall profile settings in Windows Security."
+                ),
+                target="Windows Firewall",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        if _norm("bitlocker") == "off":
+            findings.append(create_recommendation(
+                rec_id="sec-bitlocker-off",
+                category="security",
+                severity="medium",
+                finding_type="suspected_cause",
+                title="BitLocker Drive Encryption is Off",
+                reason=(
+                    "BitLocker full-disk encryption is turned off on the system volume, "
+                    "leaving local data unencrypted if the device is lost or stolen."
+                ),
+                target="Windows BitLocker",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+        if posture.get("uac_enabled") is False:
+            findings.append(create_recommendation(
+                rec_id="sec-uac-disabled",
+                category="security",
+                severity="high",
+                finding_type="confirmed_problem",
+                title="User Account Control (UAC) is Disabled",
+                reason=(
+                    "Windows User Account Control (UAC) is disabled (EnableLUA=0), "
+                    "allowing programs to elevate privileges without explicit confirmation."
+                ),
+                target="Windows UAC",
+                action="review_os_security_posture",
+                reversible=True
+            ))
+
+    detections = snapshot.get("defender_detections")
+    if isinstance(detections, list) and len(detections) > 0:
+        count = len(detections)
+        sample_names = [
+            str(d.get("threat_name")).strip()
+            for d in detections
+            if isinstance(d, dict) and d.get("threat_name")
+        ][:3]
+        sample_suffix = f" (e.g., {', '.join(sample_names)})" if sample_names else ""
         findings.append(create_recommendation(
-            rec_id="sec-os-sip-disabled",
+            rec_id="sec-defender-detections",
             category="security",
             severity="high",
-            finding_type="confirmed_problem",
-            title="System Integrity Protection (SIP) is Disabled",
-            reason=(
-                "macOS System Integrity Protection (SIP) is currently disabled, "
-                "leaving protected system files and processes modifiable."
-            ),
-            target="macOS SIP",
-            action="review_os_security_posture",
-            reversible=True
-        ))
-
-    if _norm("gatekeeper") == "disabled":
-        findings.append(create_recommendation(
-            rec_id="sec-os-gatekeeper-disabled",
-            category="security",
-            severity="high",
-            finding_type="confirmed_problem",
-            title="Gatekeeper App Verification is Disabled",
-            reason=(
-                "macOS Gatekeeper assessment is disabled, allowing unverified applications "
-                "to run without developer signature checks."
-            ),
-            target="macOS Gatekeeper",
-            action="review_os_security_posture",
-            reversible=True
-        ))
-
-    if _norm("filevault") == "off":
-        findings.append(create_recommendation(
-            rec_id="sec-os-filevault-off",
-            category="security",
-            severity="medium",
             finding_type="suspected_cause",
-            title="FileVault Disk Encryption is Off",
+            title=f"Recent Microsoft Defender Detections ({count})",
             reason=(
-                "FileVault full-disk encryption is turned off, leaving local data "
-                "unencrypted if the device is lost or stolen."
+                f"Microsoft Defender recorded {count} recent threat detection(s){sample_suffix}. "
+                "These items are surfaced directly from Windows Security telemetry for investigation "
+                "(this tool does not perform custom antivirus scanning)."
             ),
-            target="macOS FileVault",
-            action="review_os_security_posture",
-            reversible=True
-        ))
-
-    if _norm("firewall") == "disabled":
-        findings.append(create_recommendation(
-            rec_id="sec-os-firewall-disabled",
-            category="security",
-            severity="low",
-            finding_type="observation",
-            title="macOS Application Firewall is Disabled",
-            reason=(
-                "The built-in macOS Application Firewall is currently disabled. "
-                "Enabling it can help restrict unsolicited incoming network connections."
-            ),
-            target="macOS Firewall",
-            action="review_os_security_posture",
+            target="Microsoft Defender",
+            action="review_defender_detections",
             reversible=True
         ))
 

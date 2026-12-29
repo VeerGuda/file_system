@@ -252,7 +252,17 @@ _SECURITY_POSTURE_LABELS: Tuple[Tuple[str, str], ...] = (
     ("filevault", "FileVault"),
     ("gatekeeper", "Gatekeeper"),
     ("firewall", "Firewall"),
+    ("defender_realtime", "Defender"),
+    ("windows_firewall", "Firewall"),
+    ("bitlocker", "BitLocker"),
+    ("uac_enabled", "UAC"),
 )
+
+
+def _format_security_posture_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "enabled" if val else "disabled"
+    return str(val)
 
 
 def _format_finding_type_tag(finding_type: Any) -> str:
@@ -1975,7 +1985,7 @@ def render_report(
         else {}
     )
     sec_parts = [
-        f"{label}={sec_posture[key]}"
+        f"{label}={_format_security_posture_value(sec_posture[key])}"
         for key, label in _SECURITY_POSTURE_LABELS
         if sec_posture.get(key) is not None
     ]

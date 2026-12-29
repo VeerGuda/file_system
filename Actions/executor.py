@@ -22,6 +22,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 import uuid
@@ -971,6 +972,21 @@ def execute_action(
             process_collector=process_collector,
         )
         return _build_preview_result(action, validation, home_dir=home_dir)
+
+    if sys.platform == "win32":
+        err_msg = "Windows cleanup execution is not enabled yet (read-only mode)."
+        return ActionResult(
+            success=False,
+            dry_run=False,
+            action_id=action.id,
+            action_type=action.action_type,
+            target=action.target,
+            message=f"BLOCKED: {err_msg}",
+            original_path=None,
+            new_path=None,
+            reversible=False,
+            error=err_msg,
+        )
 
     is_virtual = _is_virtual_vendor_target(action)
     orig_path_for_error: Optional[str] = None

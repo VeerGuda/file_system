@@ -12,7 +12,6 @@ import contextlib
 import copy
 from datetime import datetime, timezone
 import errno
-import fcntl
 import json
 import math
 import os
@@ -21,6 +20,8 @@ import tempfile
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
+
+from Actions.lock import acquire_file_lock, release_file_lock
 
 from Analysis.policy import (
     _canonicalize_parent,
@@ -299,7 +300,7 @@ def acquire_action_lock(
 ) -> Iterator[str]:
     """
     Acquire an exclusive process lock on `<home>/.file_cleanup/action.lock`
-    (or an explicit safe `lock_path`) using non-blocking `fcntl.flock` with
+    (or an explicit safe `lock_path`) using non-blocking file locking with
     bounded retry up to `timeout` seconds.
 
     Never follows symlinked directories or symlinked lock files. Raises
@@ -354,34 +355,28 @@ def acquire_action_lock(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Lock file path must be a regular file: '{path}'")
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
 
         deadline = time.monotonic() + float(timeout)
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquire_file_lock(fd)
                 acquired = True
                 break
-            except OSError as exc:
-                if isinstance(exc, BlockingIOError) or exc.errno in (
-                    errno.EACCES,
-                    errno.EAGAIN,
-                    errno.EWOULDBLOCK,
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        raise TimeoutError(
-                            "Another cleanup or undo operation is currently in progress"
-                        ) from exc
-                    time.sleep(min(float(poll_interval), remaining))
-                else:
-                    raise
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError(
+                        "Another cleanup or undo operation is currently in progress"
+                    ) from exc
+                time.sleep(min(float(poll_interval), remaining))
 
         yield path
     finally:
         if acquired:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                release_file_lock(fd)
             except OSError:
                 pass
         try:

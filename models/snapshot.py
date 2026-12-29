@@ -11,8 +11,10 @@ import datetime
 import inspect
 import json
 import os
+import sys
 from typing import Any, Callable, Dict, Optional
 
+from collectors import get_platform_collector
 from System_Inspector.system_stats import get_system_stats
 from System_Inspector.processes import get_processes, group_by_application
 from System_Inspector.startup import get_startup_items
@@ -33,7 +35,7 @@ def match_startup_to_processes(startup_entries, processes):
     for p in processes:
         cmd = p.get("command", "")
         pid = p.get("pid")
-        basename = os.path.basename(cmd)
+        basename = os.path.basename(cmd.replace("\\", "/"))
 
         if cmd not in cmd_to_pids:
             cmd_to_pids[cmd] = []
@@ -52,7 +54,7 @@ def match_startup_to_processes(startup_entries, processes):
             if exec_path in cmd_to_pids:
                 matching_pids.extend(cmd_to_pids[exec_path])
             # Check executable basename
-            exec_base = os.path.basename(exec_path)
+            exec_base = os.path.basename(exec_path.replace("\\", "/"))
             if exec_base in cmd_to_pids:
                 matching_pids.extend(cmd_to_pids[exec_base])
 
@@ -75,9 +77,9 @@ def build_application_inventory(installed_apps, grouped_running_apps, startup_en
 
     # 1. Index installed applications
     for app in installed_apps:
-        name = app.get("name")
+        name = app.get("name") or ""
         app_path = app.get("path", "")
-        folder_name = os.path.basename(app_path).replace(".app", "") if app_path else name
+        folder_name = os.path.basename(app_path.replace("\\", "/")).replace(".app", "") if app_path else name
 
         entry = {
             "name": folder_name if folder_name else name,
@@ -226,6 +228,9 @@ def _call_collector(func: Callable[..., Any], **candidate_kwargs: Any) -> Any:
     except (ValueError, TypeError):
         return func()
 
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return func(**candidate_kwargs)
+
     accepted = {}
     for name, value in candidate_kwargs.items():
         param = sig.parameters.get(name)
@@ -309,6 +314,140 @@ def _notify_progress(
         progress_callback(stage_label)
 
 
+def _group_windows_processes(processes_data: Any) -> list:
+    try:
+        from collectors.windows.processes import (
+            group_by_application as win_group_by_application,
+        )
+        return win_group_by_application(processes_data)
+    except Exception:
+        return group_by_application(processes_data)
+
+
+def _build_windows_snapshot(
+    *,
+    timestamp: str,
+    scan_dirs: Any,
+    mode: str,
+    use_cache: bool,
+    max_workers: int,
+    effective_workers: int,
+    home_dir: Any,
+    progress_callback: Optional[Callable[[str], Any]],
+    sys_cpu_samples: int,
+    sys_include_io: bool,
+) -> Dict[str, Any]:
+    collector = get_platform_collector("windows")
+
+    tasks: Dict[str, Callable[[], Any]] = {
+        "system_stats": lambda: _call_collector(
+            collector.get_system_stats,
+            cpu_samples=sys_cpu_samples,
+            include_io=sys_include_io,
+        ),
+        "processes": lambda: _call_collector(collector.get_processes),
+        "startup": lambda: _call_collector(
+            collector.get_startup_items,
+            use_cache=use_cache,
+            max_workers=max_workers,
+            home_dir=home_dir,
+        ),
+        "files": lambda: _call_collector(
+            collector.get_file_cleanup_snapshot,
+            mode=mode,
+            use_cache=use_cache,
+            home_dir=home_dir,
+            max_workers=effective_workers,
+        ),
+        "software": lambda: _call_collector(
+            collector.get_installed_software,
+            scan_dirs=scan_dirs,
+            mode=mode,
+            use_cache=use_cache,
+            home_dir=home_dir,
+            max_workers=max_workers,
+        ),
+    }
+
+    if hasattr(collector, "get_services"):
+        tasks["services"] = lambda: _call_collector(collector.get_services)
+    if hasattr(collector, "get_defender_detections"):
+        tasks["defender_detections"] = lambda: _call_collector(
+            collector.get_defender_detections
+        )
+    if hasattr(collector, "get_event_log_summary"):
+        tasks["event_logs"] = lambda: _call_collector(collector.get_event_log_summary)
+    elif hasattr(collector, "get_event_logs"):
+        tasks["event_logs"] = lambda: _call_collector(collector.get_event_logs)
+
+    collected: Dict[str, Any] = {}
+    if max_workers > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_stage = {
+                executor.submit(fn): stage for stage, fn in tasks.items()
+            }
+            for future in as_completed(future_to_stage):
+                stage = future_to_stage[future]
+                collected[stage] = future.result()
+                _notify_progress(progress_callback, stage)
+    else:
+        for stage, fn in tasks.items():
+            collected[stage] = fn()
+            _notify_progress(progress_callback, stage)
+
+    system_data = collected.get("system_stats") or {}
+    raw_processes = collected.get("processes")
+    if isinstance(raw_processes, dict):
+        processes_data = raw_processes.get("processes", [])
+        grouped_apps = raw_processes.get("applications")
+    else:
+        processes_data = raw_processes if isinstance(raw_processes, list) else []
+        grouped_apps = None
+
+    raw_startup = collected.get("startup")
+    if isinstance(raw_startup, dict):
+        startup_data = raw_startup.get("startup_entries", raw_startup.get("items", []))
+    else:
+        startup_data = raw_startup if isinstance(raw_startup, list) else []
+
+    raw_software = collected.get("software")
+    software_data = raw_software if isinstance(raw_software, list) else []
+
+    raw_files = collected.get("files")
+    files_data = raw_files if isinstance(raw_files, dict) else {}
+
+    services_data = collected.get("services")
+    if services_data is None:
+        services_data = {}
+    defender_detections = collected.get("defender_detections")
+    if not isinstance(defender_detections, list):
+        defender_detections = []
+    event_logs = collected.get("event_logs")
+    if event_logs is None:
+        event_logs = {}
+
+    if grouped_apps is None:
+        grouped_apps = _group_windows_processes(processes_data)
+
+    match_startup_to_processes(startup_data, processes_data)
+    app_inventory = build_application_inventory(software_data, grouped_apps, startup_data)
+
+    return {
+        "platform": "windows",
+        "timestamp": timestamp,
+        "system": system_data,
+        "processes": processes_data,
+        "grouped_apps": grouped_apps,
+        "applications": software_data,
+        "application_inventory": app_inventory,
+        "startup_entries": startup_data,
+        "files": files_data,
+        "services": services_data,
+        "defender_detections": defender_detections,
+        "event_logs": event_logs,
+    }
+
+
 def build_snapshot(
     scan_dirs=None,
     mode="deep",
@@ -316,9 +455,10 @@ def build_snapshot(
     max_workers=4,
     home_dir=None,
     progress_callback=None,
+    platform_name: Optional[str] = None,
 ):
     """
-    Executes all 5 read-only system collectors and builds a unified machine snapshot.
+    Executes all read-only system collectors and builds a unified machine snapshot.
     Supports 'quick' and 'deep' modes, bounded concurrency when max_workers > 1,
     shared directory-size caching across files/software, and stage progress callbacks.
     """
@@ -327,10 +467,32 @@ def build_snapshot(
     if isinstance(max_workers, bool) or not isinstance(max_workers, int):
         raise ValueError("max_workers must be an integer")
 
+    effective_platform = (
+        ("windows" if sys.platform == "win32" else "macos")
+        if platform_name is None
+        else str(platform_name).strip()
+    ).lower()
     timestamp = datetime.datetime.now().isoformat()
     effective_workers = max(1, max_workers)
     sys_cpu_samples = 2 if mode == "quick" else 3
     sys_include_io = mode != "quick"
+
+    if effective_platform in ("windows", "win32"):
+        return _build_windows_snapshot(
+            timestamp=timestamp,
+            scan_dirs=scan_dirs,
+            mode=mode,
+            use_cache=use_cache,
+            max_workers=max_workers,
+            effective_workers=effective_workers,
+            home_dir=home_dir,
+            progress_callback=progress_callback,
+            sys_cpu_samples=sys_cpu_samples,
+            sys_include_io=sys_include_io,
+        )
+
+    if effective_platform not in ("macos", "darwin"):
+        raise NotImplementedError(f"Unsupported platform: {effective_platform!r}")
 
     dir_sizes: Dict[str, int] = {}
     using_real_fs_collectors = (
