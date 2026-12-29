@@ -44,6 +44,12 @@ from Actions.planner import (
 from Actions.recovery import collect_recovery_summary, format_recovery_report
 from Actions.undo import undo_action, undo_last_action
 from Actions.validator import validate_action
+from Analysis.app_manager import (
+    ApplicationProfile,
+    build_app_profiles,
+    get_app_profile,
+    summarize_applications,
+)
 from Analysis.cleanup import (
     REVERSIBLE_STAGED_ACTIONS,
     analyze_cleanup,
@@ -72,6 +78,12 @@ from models.scan_session import (
     save_scan_session,
 )
 from models.snapshot import build_snapshot
+from models.telemetry_store import (
+    compute_trends,
+    list_snapshots,
+    record_maintenance_event,
+    record_snapshot,
+)
 
 _CATEGORY_LABELS: Dict[str, str] = {
     "vendor_managed_cache": "Vendor Cache",
@@ -100,6 +112,8 @@ _HISTORY_DEFAULT_LIMIT = 20
 _DUPLICATES_DEFAULT_LIMIT = 20
 _DEV_ENVS_DEFAULT_LIMIT = 10
 _DEFAULT_DEV_ENV_MIN_BYTES = 100 * 1024 * 1024
+_APPS_DEFAULT_LIMIT = 25
+_TRENDS_RECENT_SNAPSHOTS_LIMIT = 5
 
 _INTERNAL_EVIDENCE_PREFIXES: Tuple[str, ...] = (
     "Score summary:",
@@ -588,6 +602,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help="Disable selective app metadata caching for a fresh uncached scan",
+    )
+    parser.add_argument(
+        "--apps",
+        action="store_true",
+        help=(
+            "Display unified Application Manager summary and table (read-only; "
+            "supports --session, --all, and --json)"
+        ),
+    )
+    parser.add_argument(
+        "--app",
+        metavar="QUERY",
+        type=str,
+        default=None,
+        help=(
+            "Inspect a single application profile in detail by name or bundle ID "
+            "(read-only; supports --session and --json)"
+        ),
+    )
+    parser.add_argument(
+        "--trends",
+        action="store_true",
+        help=(
+            "Display longitudinal system health & maintenance trends from local telemetry "
+            "(read-only; skips full system scan; supports --json)"
+        ),
+    )
+    parser.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="Skip recording scan summary and maintenance metrics to ~/.file_cleanup/telemetry.db",
     )
     return parser
 
@@ -1166,6 +1211,548 @@ def _persist_scan_session(
         return None
 
 
+def _get_telemetry_db_path(home_dir: Optional[str] = None) -> str:
+    """Resolve the local telemetry SQLite DB path under the active home directory."""
+    base_home = home_dir if home_dir is not None else os.path.expanduser("~")
+    return os.path.join(base_home, ".file_cleanup", "telemetry.db")
+
+
+def _record_telemetry_snapshot(
+    diagnostics: Dict[str, Any],
+    home_dir: Optional[str] = None,
+    db_path: Optional[str] = None,
+    progress_stream: Optional[Any] = None,
+) -> Optional[int]:
+    """
+    Best-effort local recording of aggregate scan summary metrics to SQLite.
+    Never fatal so read-only environments or tests never crash.
+    """
+    try:
+        snapshot = diagnostics.get("snapshot", {})
+        intelligence = diagnostics.get("intelligence")
+        perf_findings = diagnostics.get("perf_findings")
+        scan_mode = diagnostics.get("scan_mode", "deep")
+        profile_dicts: List[Dict[str, Any]] = []
+        for prof in build_app_profiles(snapshot):
+            entry = prof.to_dict()
+            entry["cache_bytes"] = prof.cache_size_bytes
+            profile_dicts.append(entry)
+        effective_db_path = (
+            db_path if db_path is not None else _get_telemetry_db_path(home_dir=home_dir)
+        )
+        return record_snapshot(
+            snapshot=snapshot,
+            cleanup_report=intelligence,
+            perf_findings=perf_findings,
+            app_profiles=profile_dicts,
+            scan_mode=scan_mode,
+            db_path=effective_db_path,
+        )
+    except Exception as exc:
+        _emit_progress(
+            progress_stream,
+            f"Note: unable to record telemetry snapshot ({exc}); continuing read-only scan.",
+        )
+        return None
+
+
+def _record_telemetry_maintenance(
+    action: ProposedAction,
+    result: ActionResult,
+    session_id: Optional[str] = None,
+    home_dir: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Best-effort local recording of an executed maintenance action outcome.
+    Never fatal and never stores personal file paths.
+    """
+    try:
+        effective_db_path = (
+            db_path if db_path is not None else _get_telemetry_db_path(home_dir=home_dir)
+        )
+        metadata = action.metadata if isinstance(action.metadata, dict) else {}
+        target_category = metadata.get("category")
+        raw_est = _get_int_field(metadata, "estimated_reclaim_bytes")
+        estimated_reclaim_bytes = raw_est if raw_est > 0 else None
+        return record_maintenance_event(
+            result,
+            session_id=session_id,
+            target_category=target_category,
+            estimated_reclaim_bytes=estimated_reclaim_bytes,
+            db_path=effective_db_path,
+        )
+    except Exception:
+        return None
+
+
+def _format_signed_bytes(delta: Optional[int]) -> str:
+    if delta is None or isinstance(delta, bool):
+        return "N/A"
+    if delta > 0:
+        return f"+{format_bytes(delta)}"
+    if delta < 0:
+        return f"-{format_bytes(abs(delta))}"
+    return "0 B"
+
+
+def _format_signed_percent(delta: Optional[float]) -> str:
+    if delta is None or isinstance(delta, bool) or not _is_finite_number(delta):
+        return "N/A"
+    val = float(delta)
+    if val > 0:
+        return f"+{val:.2f}%"
+    if val < 0:
+        return f"-{abs(val):.2f}%"
+    return "0.00%"
+
+
+def _load_snapshot_for_app_query(
+    session_id: Optional[str] = None,
+    *,
+    home_dir: Optional[str] = None,
+    mode: str = "deep",
+    max_workers: int = 4,
+    use_cache: bool = True,
+    progress_stream: Optional[Any] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+    """
+    Load a system snapshot from a saved ScanSession or a fresh read-only scan.
+    Returns (snapshot, resolved_session_id, error_message).
+    """
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None, None, "Session ID for --session must be a non-empty string."
+        req_sid = session_id.strip()
+        try:
+            loaded = load_scan_session(req_sid, home_dir=home_dir)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return (
+                None,
+                None,
+                f"Scan session '{req_sid}' could not be loaded ({exc}). "
+                "Please run a fresh scan with --scan.",
+            )
+        _emit_progress(
+            progress_stream,
+            f"Loaded snapshot from scan session '{loaded.session_id}'...",
+        )
+        return loaded.snapshot, loaded.session_id, None
+
+    _emit_progress(
+        progress_stream,
+        f"Collecting read-only application & runtime telemetry ({mode} scan)...",
+    )
+    snapshot = _call_with_supported_kwargs(
+        build_snapshot,
+        mode=mode,
+        use_cache=use_cache,
+        max_workers=max_workers,
+        home_dir=home_dir,
+    )
+    return snapshot, None, None
+
+
+def render_apps_report(
+    profiles: Sequence[ApplicationProfile],
+    summary: Dict[str, Any],
+    show_all: bool = False,
+) -> None:
+    """Render the read-only Application Manager summary and table."""
+    print_header("APPLICATION MANAGER (READ-ONLY)")
+
+    print(
+        f"  • Total Applications:   {summary.get('total_apps', len(profiles))} "
+        f"({summary.get('running_apps', 0)} running, "
+        f"{summary.get('startup_enabled_apps', 0)} startup-enabled, "
+        f"{summary.get('system_apps', 0)} system, "
+        f"{summary.get('stale_apps_count', 0)} stale >=180d)"
+    )
+    print(
+        f"  • Total Footprint:      {format_bytes(summary.get('total_footprint_bytes', 0))}"
+    )
+    print(
+        f"  ├─ Disposable Cache:    {format_bytes(summary.get('total_cache_bytes', 0))}"
+    )
+    print(
+        f"  └─ Persistent Data:     {format_bytes(summary.get('total_associated_data_bytes', 0))} "
+        "(non-disposable)"
+    )
+
+    items = list(profiles)
+    if not items:
+        print("\n  No applications detected in snapshot.")
+        return
+
+    print()
+    print(
+        f"  {'APPLICATION':<26} {'FOOTPRINT':<12} {'CACHE':<11} "
+        f"{'CPU%':<7} {'MEM%':<7} {'STATE':<9} {'STARTUP'}"
+    )
+    print("  " + "-" * 78)
+
+    limit = len(items) if show_all else _APPS_DEFAULT_LIMIT
+    for prof in items[:limit]:
+        name = _sanitize_display_text(prof.name).strip()[:24] or "Unknown"
+        footprint = format_bytes(prof.total_footprint_bytes)
+        cache_sz = format_bytes(prof.cache_size_bytes)
+        cpu_str = f"{prof.cpu_percent:.1f}%" if prof.running else "-"
+        mem_str = f"{prof.memory_percent:.1f}%" if prof.running else "-"
+        state = "Running" if prof.running else "Idle"
+        startup = "Yes" if prof.startup_enabled else "No"
+        print(
+            f"  {name:<26} {footprint:<12} {cache_sz:<11} "
+            f"{cpu_str:<7} {mem_str:<7} {state:<9} {startup}"
+        )
+
+    if len(items) > limit:
+        print(f"\n  ... and {len(items) - limit} more application(s) (use --all to view all)")
+    print('\n  Tip: inspect one app with: python main.py --app "<APP_NAME_OR_BUNDLE_ID>"')
+
+
+def handle_apps_command(
+    *,
+    session_id: Optional[str] = None,
+    show_all: bool = False,
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    mode: str = "deep",
+    max_workers: int = 4,
+    use_cache: bool = True,
+) -> int:
+    """Strictly read-only handler for `--apps`."""
+    snapshot, resolved_session_id, err = _load_snapshot_for_app_query(
+        session_id=session_id,
+        home_dir=home_dir,
+        mode=mode,
+        max_workers=max_workers,
+        use_cache=use_cache,
+        progress_stream=sys.stderr,
+    )
+    if err is not None or snapshot is None:
+        _emit_cli_error(err or "Failed to load system snapshot.", as_json=as_json)
+        return 1
+
+    profiles = build_app_profiles(snapshot, sort_by="footprint")
+    summary = summarize_applications(profiles)
+
+    if as_json:
+        payload: Dict[str, Any] = {
+            "timestamp": snapshot.get("timestamp"),
+            "summary": summary,
+            "count": len(profiles),
+            "applications": [p.to_dict() for p in profiles],
+        }
+        if resolved_session_id is not None:
+            payload["session_id"] = resolved_session_id
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    render_apps_report(profiles, summary, show_all=show_all)
+    return 0
+
+
+def render_app_detail(profile: ApplicationProfile) -> None:
+    """Render a detailed read-only profile for a single application."""
+    display_name = _sanitize_display_text(profile.name).strip() or profile.name
+    print_header(f"APPLICATION PROFILE: {display_name} (READ-ONLY)")
+
+    # Identity & metadata
+    _print_sub_header("IDENTITY & INSTALL METADATA")
+    print(f"  • Name:              {display_name}")
+    print(f"  • Version:           {profile.version or 'Unknown'}")
+    print(f"  • Bundle ID:         {profile.bundle_id or 'Unknown'}")
+    print(f"  • Architecture:      {profile.architecture or 'Unknown'}")
+    print(f"  • Developer:         {_sanitize_display_text(profile.developer) if profile.developer else 'Unknown'}")
+    print(f"  • Signature Status:  {profile.signature_status or 'unknown'}")
+    print(f"  • System App:        {'Yes' if profile.is_system_app else 'No'}")
+    print(f"  • Install Location:  {profile.install_location or 'Unknown'}")
+    if profile.last_used:
+        days_suffix = (
+            f" ({profile.last_used_days}d ago)"
+            if profile.last_used_days is not None
+            else ""
+        )
+        print(f"  • Last Used:         {profile.last_used}{days_suffix}")
+    else:
+        print("  • Last Used:         Unknown")
+
+    # Storage breakdown
+    _print_sub_header("STORAGE BREAKDOWN")
+    print(f"  • App Size:          {format_bytes(profile.app_size_bytes)}")
+    print(f"  • Cache Size:        {format_bytes(profile.cache_size_bytes)} (disposable)")
+    print(
+        f"  • Associated Data:   {format_bytes(profile.associated_data_bytes)} "
+        "(persistent — non-disposable)"
+    )
+    print(f"  • Total Footprint:   {format_bytes(profile.total_footprint_bytes)}")
+
+    # Associated paths
+    _print_sub_header(f"ASSOCIATED PATHS ({len(profile.associated_paths)})")
+    if profile.associated_paths:
+        for entry in profile.associated_paths:
+            tag = "[disposable]" if entry.get("disposable") else "[persistent]"
+            role = entry.get("role") or "other"
+            size_str = (
+                format_bytes(entry.get("size_bytes"))
+                if entry.get("size_bytes") is not None
+                else "Unknown size"
+            )
+            print(f"  • {tag} ({role}) {size_str:<10}  {entry.get('path', '')}")
+    else:
+        print("  None detected.")
+
+    # Live runtime processes
+    _print_sub_header("LIVE PROCESSES")
+    if profile.running:
+        pids_str = ", ".join(str(pid) for pid in profile.pids) if profile.pids else "Unknown"
+        print(f"  • Status:            Running ({profile.process_count} process(es))")
+        print(f"  • PIDs:              {pids_str}")
+        print(
+            f"  • Resource Usage:    CPU {profile.cpu_percent:.1f}%  |  "
+            f"MEM {profile.memory_percent:.1f}%"
+        )
+    else:
+        print("  • Status:            Not running")
+
+    # Startup entries & background services
+    _print_sub_header("STARTUP ENTRIES & BACKGROUND SERVICES")
+    print(f"  • Startup Enabled:   {'Yes' if profile.startup_enabled else 'No'}")
+    if profile.startup_entries:
+        print("  • Startup Entries:")
+        for entry in profile.startup_entries:
+            label = _sanitize_display_text(
+                entry.get("label") or entry.get("name") or "Unknown"
+            ).strip()
+            stype = entry.get("type") or "startup"
+            running_tag = " [running]" if entry.get("is_running") else ""
+            print(f"      - {label} ({stype}){running_tag}")
+    if profile.background_services:
+        print("  • Background Services:")
+        for svc in profile.background_services:
+            sname = _sanitize_display_text(
+                svc.get("display_name") or svc.get("name") or svc.get("label") or "Unknown"
+            ).strip()
+            status = svc.get("status") or svc.get("type") or "service"
+            print(f"      - {sname} ({status})")
+    if not profile.startup_entries and not profile.background_services:
+        print("  • Entries/Services:  None detected.")
+
+    # Maintenance / uninstall guidance (informational ONLY)
+    _print_sub_header("MAINTENANCE & UNINSTALL GUIDANCE (INFORMATIONAL ONLY)")
+    print(f"  • Mechanism:         {profile.maintenance_mechanism}")
+    print(
+        f"  • Uninstall Hint:    {profile.uninstall_hint or 'Manual review'} "
+        "(informational only — never auto-executed)"
+    )
+    if profile.cleanup_candidate_ids:
+        print(f"  • Cleanup Candidates: {', '.join(profile.cleanup_candidate_ids)}")
+
+
+def handle_app_detail_command(
+    query: str,
+    *,
+    session_id: Optional[str] = None,
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    mode: str = "deep",
+    max_workers: int = 4,
+    use_cache: bool = True,
+) -> int:
+    """Strictly read-only handler for `--app QUERY`. Exits non-zero if not found."""
+    if not isinstance(query, str) or not query.strip():
+        _emit_cli_error("Query for --app must be a non-empty string.", as_json=as_json)
+        return 1
+
+    cleaned_query = query.strip()
+    snapshot, resolved_session_id, err = _load_snapshot_for_app_query(
+        session_id=session_id,
+        home_dir=home_dir,
+        mode=mode,
+        max_workers=max_workers,
+        use_cache=use_cache,
+        progress_stream=sys.stderr,
+    )
+    if err is not None or snapshot is None:
+        _emit_cli_error(err or "Failed to load system snapshot.", as_json=as_json)
+        return 1
+
+    profile = get_app_profile(snapshot, cleaned_query)
+    if profile is None:
+        _emit_cli_error(
+            f"Application matching '{cleaned_query}' was not found.",
+            as_json=as_json,
+            extra={"query": cleaned_query},
+        )
+        return 1
+
+    if as_json:
+        payload = profile.to_dict()
+        if resolved_session_id is not None:
+            payload["session_id"] = resolved_session_id
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    render_app_detail(profile)
+    return 0
+
+
+def render_trends_report(
+    trends: Dict[str, Any],
+    recent_snapshots: Sequence[Dict[str, Any]],
+) -> None:
+    """Render read-only longitudinal system health and maintenance trends."""
+    print_header("SYSTEM HEALTH & MAINTENANCE TRENDS (READ-ONLY)")
+
+    maint = trends.get("maintenance_summary") or {}
+
+    if trends.get("insufficient_data"):
+        msg = trends.get("message") or "At least 2 recorded scans are required to compute trends."
+        print(f"  {msg}")
+        print(f"  Recorded scans: {trends.get('snapshot_count', 0)}")
+        if recent_snapshots:
+            latest = recent_snapshots[0]
+            print(
+                f"  Latest scan:    {latest.get('recorded_at', 'Unknown')} "
+                f"(mode: {latest.get('scan_mode', 'unknown')})"
+            )
+        if maint.get("event_count", 0) > 0:
+            print(
+                f"\n  Maintenance History: {maint.get('event_count', 0)} event(s) "
+                f"({maint.get('successful_count', 0)} succeeded), "
+                f"total recovered: {format_bytes(maint.get('total_actual_recovered_bytes', 0))}"
+            )
+        print("  Tip: run `python main.py --scan` over time to build local trend history.")
+        return
+
+    print(
+        f"  • Scans Analyzed:     {trends.get('snapshot_count', 0)} "
+        f"({trends.get('oldest_recorded_at', 'Unknown')} -> "
+        f"{trends.get('latest_recorded_at', 'Unknown')})"
+    )
+    print(
+        f"  • Disk Free Delta:    {_format_signed_bytes(trends.get('disk_free_delta_bytes'))}"
+    )
+    print(
+        f"  • Disk Used % Delta:  {_format_signed_percent(trends.get('disk_used_percent_delta'))}"
+    )
+    avg_cpu = trends.get("avg_cpu_percent")
+    avg_mem = trends.get("avg_mem_used_percent")
+    print(
+        f"  • Average CPU / Mem:  "
+        f"{f'{float(avg_cpu):.1f}%' if _is_finite_number(avg_cpu) else 'N/A'} CPU  |  "
+        f"{f'{float(avg_mem):.1f}%' if _is_finite_number(avg_mem) else 'N/A'} Memory"
+    )
+    print(
+        f"  • Memory Pressure:    {trends.get('recurring_memory_pressure_count', 0)} "
+        "scan(s) with warn/critical pressure"
+    )
+
+    growing_caches = trends.get("growing_caches") or []
+    _print_sub_header(f"GROWING CACHES ({len(growing_caches)})")
+    if growing_caches:
+        for item in growing_caches:
+            app_name = _sanitize_display_text(item.get("app_name", "Unknown")).strip()
+            print(
+                f"  • {app_name}: +{format_bytes(item.get('delta_bytes'))} "
+                f"({format_bytes(item.get('oldest_cache_bytes'))} -> "
+                f"{format_bytes(item.get('latest_cache_bytes'))})"
+            )
+    else:
+        print("  None detected.")
+
+    growing_mem = trends.get("growing_memory_apps") or []
+    if growing_mem:
+        _print_sub_header(f"GROWING MEMORY APPS ({len(growing_mem)})")
+        for item in growing_mem:
+            app_name = _sanitize_display_text(item.get("app_name", "Unknown")).strip()
+            print(
+                f"  • {app_name}: +{float(item.get('delta_percent', 0.0)):.1f}% "
+                f"({float(item.get('oldest_memory_percent', 0.0)):.1f}% -> "
+                f"{float(item.get('latest_memory_percent', 0.0)):.1f}%)"
+            )
+
+    _print_sub_header("APPLICATION & STARTUP CHANGES")
+    newly_installed = trends.get("newly_installed_apps") or []
+    removed_apps = trends.get("removed_apps") or []
+    new_startup = trends.get("new_startup_apps") or []
+    print(f"  • Newly Installed:    {', '.join(newly_installed) if newly_installed else 'None'}")
+    print(f"  • Removed Apps:       {', '.join(removed_apps) if removed_apps else 'None'}")
+    print(f"  • New Startup Apps:   {', '.join(new_startup) if new_startup else 'None'}")
+
+    _print_sub_header("MAINTENANCE RECOVERY SUMMARY")
+    print(
+        f"  • Executed Events:    {maint.get('event_count', 0)} total "
+        f"({maint.get('successful_count', 0)} succeeded)"
+    )
+    print(
+        f"  • Actual Recovered:   {format_bytes(maint.get('total_actual_recovered_bytes', 0))}"
+    )
+
+    if recent_snapshots:
+        _print_sub_header(f"RECENT RECORDED SCANS (LAST {len(recent_snapshots)})")
+        print(f"  {'RECORDED AT':<22} {'MODE':<7} {'CPU%':<7} {'MEM%':<7} {'DISK%':<8} {'FREE'}")
+        print("  " + "-" * 68)
+        for snap in recent_snapshots:
+            ts = str(snap.get("recorded_at") or "Unknown")[:20]
+            mode_s = str(snap.get("scan_mode") or "-")[:6]
+            cpu_s = (
+                f"{float(snap['cpu_avg_percent']):.1f}%"
+                if _is_finite_number(snap.get("cpu_avg_percent"))
+                else "-"
+            )
+            mem_s = (
+                f"{float(snap['mem_used_percent']):.1f}%"
+                if _is_finite_number(snap.get("mem_used_percent"))
+                else "-"
+            )
+            disk_s = (
+                f"{float(snap['disk_used_percent']):.1f}%"
+                if _is_finite_number(snap.get("disk_used_percent"))
+                else "-"
+            )
+            free_s = (
+                format_bytes(snap.get("disk_free_bytes"))
+                if snap.get("disk_free_bytes") is not None
+                else "-"
+            )
+            print(f"  {ts:<22} {mode_s:<7} {cpu_s:<7} {mem_s:<7} {disk_s:<8} {free_s}")
+
+
+def handle_trends_command(
+    *,
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> int:
+    """Strictly read-only handler for `--trends`. Never runs a system scan."""
+    effective_db_path = (
+        db_path if db_path is not None else _get_telemetry_db_path(home_dir=home_dir)
+    )
+    try:
+        trends = compute_trends(db_path=effective_db_path)
+        recent_snapshots = list_snapshots(
+            limit=_TRENDS_RECENT_SNAPSHOTS_LIMIT,
+            db_path=effective_db_path,
+        )
+    except (ValueError, OSError) as exc:
+        err = str(exc) or exc.__class__.__name__
+        _emit_cli_error(f"Failed to read local telemetry trends: {err}", as_json=as_json)
+        return 1
+
+    if as_json:
+        payload = {
+            "db_path": effective_db_path,
+            "trends": trends,
+            "recent_snapshots": recent_snapshots,
+        }
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    render_trends_report(trends, recent_snapshots)
+    return 0
+
+
 def handle_undo_command(
     action_id: Optional[str] = None,
     dry_run: bool = False,
@@ -1257,6 +1844,7 @@ def handle_execute_command(
     use_cache: bool = True,
     session_id: Optional[str] = None,
     live_process_check: Optional[bool] = None,
+    record_telemetry: bool = True,
     *,
     action_id: Optional[Union[str, Sequence[str]]] = None,
 ) -> int:
@@ -1620,6 +2208,14 @@ def handle_execute_command(
             history_path=history_path,
             live_process_check=use_live_check,
         )
+
+        if record_telemetry:
+            _record_telemetry_maintenance(
+                action,
+                result,
+                session_id=resolved_session_id,
+                home_dir=home_dir,
+            )
 
         history_id: Optional[str] = None
         if result.success:
@@ -2262,6 +2858,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_recovery = bool(args.recovery)
     has_duplicates = bool(args.duplicates)
     has_dev_envs = bool(args.dev_envs)
+    has_apps = bool(args.apps)
+    has_app = args.app is not None
+    has_trends = bool(args.trends)
     has_session = args.session is not None
 
     # Refuse conflicting scan mode or invalid worker flags cleanly.
@@ -2282,6 +2881,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     max_workers = args.workers
     use_cache = not args.no_cache
     save_session = not args.no_session
+    save_telemetry = (not args.no_telemetry) and (not args.no_session)
 
     # Refuse conflicting primary action modes cleanly.
     if has_execute and (has_undo or has_undo_last):
@@ -2327,14 +2927,94 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 1
     if has_session and (
-        has_history or has_recovery or has_undo or has_undo_last or has_duplicates or has_dev_envs
+        has_history
+        or has_recovery
+        or has_undo
+        or has_undo_last
+        or has_duplicates
+        or has_dev_envs
+        or has_trends
     ):
         _emit_cli_error(
             "Cannot combine --session with --history, --recovery, --undo, --undo-last, "
-            "--duplicates, or --dev-envs.",
+            "--duplicates, --dev-envs, or --trends.",
             as_json=args.json,
         )
         return 1
+    if has_apps and (
+        has_app
+        or has_trends
+        or has_execute
+        or has_undo
+        or has_undo_last
+        or has_history
+        or has_recovery
+        or has_duplicates
+        or has_dev_envs
+    ):
+        _emit_cli_error(
+            "Cannot combine --apps with --app, --trends, --execute, --undo, "
+            "--undo-last, --history, --recovery, --duplicates, or --dev-envs.",
+            as_json=args.json,
+        )
+        return 1
+    if has_app and (
+        has_trends
+        or has_execute
+        or has_undo
+        or has_undo_last
+        or has_history
+        or has_recovery
+        or has_duplicates
+        or has_dev_envs
+    ):
+        _emit_cli_error(
+            "Cannot combine --app with --trends, --execute, --undo, "
+            "--undo-last, --history, --recovery, --duplicates, or --dev-envs.",
+            as_json=args.json,
+        )
+        return 1
+    if has_trends and (
+        has_execute
+        or has_undo
+        or has_undo_last
+        or has_history
+        or has_recovery
+        or has_duplicates
+        or has_dev_envs
+    ):
+        _emit_cli_error(
+            "Cannot combine --trends with --execute, --undo, --undo-last, "
+            "--history, --recovery, --duplicates, or --dev-envs.",
+            as_json=args.json,
+        )
+        return 1
+
+    # Read-only local telemetry trends (skips full system scan).
+    if has_trends:
+        return handle_trends_command(
+            as_json=args.json,
+        )
+
+    # Read-only unified Application Manager table / single-app inspector.
+    if has_apps:
+        return handle_apps_command(
+            session_id=args.session,
+            show_all=args.all,
+            as_json=args.json,
+            mode=scan_mode,
+            max_workers=max_workers,
+            use_cache=use_cache,
+        )
+    if has_app:
+        return handle_app_detail_command(
+            args.app,
+            session_id=args.session,
+            as_json=args.json,
+            mode=scan_mode,
+            max_workers=max_workers,
+            use_cache=use_cache,
+        )
 
     # Read-only duplicate file detection (skips full system scan).
     if has_duplicates:
@@ -2393,6 +3073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_workers=max_workers,
             use_cache=use_cache,
             session_id=args.session,
+            record_telemetry=not args.no_telemetry,
         )
 
     # Emit stage progress to stderr so stdout remains clean for terminal or --json output.
@@ -2474,6 +3155,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if save_session
         else None
     )
+    if save_telemetry:
+        _record_telemetry_snapshot(diagnostics, progress_stream=progress_stream)
 
     if args.json or args.output:
         report_data = build_json_report(diagnostics)
