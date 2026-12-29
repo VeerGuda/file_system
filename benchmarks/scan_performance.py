@@ -318,7 +318,16 @@ def benchmark_scan(
             profiler.enable()
 
         # --- Collectors ---
-        system_data, stages["system_stats"] = _measure_stage("collectors", get_system_stats)
+        sys_cpu_samples = 2 if mode == "quick" else 3
+        sys_include_io = mode != "quick"
+        system_data, stages["system_stats"] = _measure_stage(
+            "collectors",
+            lambda: _call_with_supported_kwargs(
+                get_system_stats,
+                cpu_samples=sys_cpu_samples,
+                include_io=sys_include_io,
+            ),
+        )
 
         def _collect_processes() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             procs = get_processes()
@@ -348,7 +357,9 @@ def benchmark_scan(
 
         def _run_user_caches() -> Tuple[int, List[Dict[str, Any]]]:
             return _call_with_supported_kwargs(
-                scan_user_caches, size_cache=shared_size_cache
+                scan_user_caches,
+                size_cache=shared_size_cache,
+                max_workers=max_workers,
             )
 
         def _run_dev_caches() -> Tuple[int, List[Dict[str, Any]]]:

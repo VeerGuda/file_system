@@ -241,6 +241,34 @@ def _get_int_field(obj: Any, name: str, default: int = 0) -> int:
     return int(round(val))
 
 
+_FINDING_TYPE_TAGS: Dict[str, str] = {
+    "confirmed_problem": "[CONFIRMED]",
+    "suspected_cause": "[SUSPECTED]",
+    "observation": "[OBSERVATION]",
+}
+
+_SECURITY_POSTURE_LABELS: Tuple[Tuple[str, str], ...] = (
+    ("sip", "SIP"),
+    ("filevault", "FileVault"),
+    ("gatekeeper", "Gatekeeper"),
+    ("firewall", "Firewall"),
+)
+
+
+def _format_finding_type_tag(finding_type: Any) -> str:
+    if not isinstance(finding_type, str):
+        return ""
+    return _FINDING_TYPE_TAGS.get(finding_type.strip().lower(), "")
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _format_confidence(score: Any) -> str:
     if score is None or isinstance(score, bool) or not isinstance(score, (int, float)):
         return "Unknown"
@@ -1829,12 +1857,131 @@ def render_report(
     mem_parts.append(f"{format_bytes(mem_comp_bytes)} compressed")
     mem_detail = ", ".join(mem_parts)
 
-    print(f"  • CPU Utilization:   {cpu_pct:.1f}%")
+    os_info = system.get("os_info") if isinstance(system.get("os_info"), dict) else {}
+    hardware = system.get("hardware") if isinstance(system.get("hardware"), dict) else {}
+    os_name = os_info.get("os_name")
+    os_version = os_info.get("os_version")
+    os_build = os_info.get("os_build")
+    os_str = " ".join(str(x).strip() for x in (os_name, os_version) if x)
+    if os_str and os_build:
+        os_str = f"{os_str} ({os_build})"
+    elif not os_str and os_build:
+        os_str = f"Build {os_build}"
+
+    cpu_brand = hardware.get("cpu_brand")
+    cores = hardware.get("logical_cores") or hardware.get("physical_cores")
+    cores_int = (
+        cores if isinstance(cores, int) and not isinstance(cores, bool) and cores > 0 else None
+    )
+    arch = hardware.get("architecture")
+    hw_base = str(cpu_brand).strip() if cpu_brand else (str(arch).strip() if arch else "")
+    if hw_base and cores_int is not None:
+        hw_str = f"{hw_base} ({cores_int} cores)"
+    elif hw_base:
+        hw_str = hw_base
+    elif cores_int is not None:
+        hw_str = f"{cores_int} cores"
+    else:
+        hw_str = ""
+
+    hw_os_line = f"{os_str} on {hw_str}" if (os_str and hw_str) else (os_str or hw_str)
+    if hw_os_line:
+        print(f"  • Hardware & OS:     {_sanitize_display_text(hw_os_line)}")
+
+    cpu_sampling = (
+        system.get("cpu_sampling") if isinstance(system.get("cpu_sampling"), dict) else {}
+    )
+    display_cpu = cpu_sampling.get("current_percent")
+    if not _is_finite_number(display_cpu):
+        display_cpu = cpu_pct if _is_finite_number(cpu_pct) else 0.0
+    cpu_line = f"{float(display_cpu):.1f}%"
+    sample_count = cpu_sampling.get("sample_count")
+    if (
+        isinstance(sample_count, int)
+        and not isinstance(sample_count, bool)
+        and sample_count >= 2
+        and _is_finite_number(cpu_sampling.get("avg_percent"))
+        and _is_finite_number(cpu_sampling.get("min_percent"))
+        and _is_finite_number(cpu_sampling.get("max_percent"))
+    ):
+        cpu_line += (
+            f" (avg {float(cpu_sampling['avg_percent']):.1f}%, "
+            f"range {float(cpu_sampling['min_percent']):.1f}–"
+            f"{float(cpu_sampling['max_percent']):.1f}% across {sample_count} samples)"
+        )
+        if cpu_sampling.get("sustained_high") is True:
+            cpu_line += " [sustained]"
+        elif cpu_sampling.get("transient_spike") is True:
+            cpu_line += " [transient spike]"
+    print(f"  • CPU Utilization:   {cpu_line}")
+
     print(f"  • Memory Usage:      {mem.get('used_percent', 0.0):.1f}% ({mem_detail})")
+    mem_extras: List[str] = []
+    pressure_level = mem.get("pressure_level")
+    if isinstance(pressure_level, str) and pressure_level.strip():
+        mem_extras.append(f"Pressure: {pressure_level.strip()}")
+    swap_used_mb = mem.get("swap_used_mb")
+    if _is_finite_number(swap_used_mb):
+        swap_total_mb = mem.get("swap_total_mb")
+        if _is_finite_number(swap_total_mb):
+            mem_extras.append(
+                f"Swap: {float(swap_used_mb):.1f} / {float(swap_total_mb):.1f} MB"
+            )
+        else:
+            mem_extras.append(f"Swap: {float(swap_used_mb):.1f} MB")
+    if mem_extras:
+        print(f"  • Memory Status:     {' | '.join(mem_extras)}")
+
     print(
         f"  • Primary Storage:   {disk.get('used_percent', 0.0):.1f}% full "
         f"({format_bytes(disk_used_bytes)} used / {format_bytes(disk_free_bytes)} free)"
     )
+    disk_io = system.get("disk_io") if isinstance(system.get("disk_io"), dict) else {}
+    if disk_io.get("available") is True and _is_finite_number(disk_io.get("mb_per_sec")):
+        io_mb_s = float(disk_io["mb_per_sec"])
+        tps = disk_io.get("tps")
+        if _is_finite_number(tps):
+            print(f"  • Disk I/O:          {io_mb_s:.1f} MB/s ({int(round(float(tps)))} tps)")
+        else:
+            print(f"  • Disk I/O:          {io_mb_s:.1f} MB/s")
+
+    battery = system.get("battery") if isinstance(system.get("battery"), dict) else {}
+    if battery.get("battery_present") is True:
+        batt_pct = battery.get("battery_percent")
+        batt_meta = [
+            str(v).strip()
+            for v in (battery.get("charging_state"), battery.get("power_source"))
+            if isinstance(v, str) and v.strip()
+        ]
+        if _is_finite_number(batt_pct):
+            batt_str = f"{int(round(float(batt_pct)))}%"
+            if batt_meta:
+                batt_str += f" ({', '.join(batt_meta)})"
+            print(f"  • Battery:           {_sanitize_display_text(batt_str)}")
+        elif batt_meta:
+            print(f"  • Battery:           {_sanitize_display_text(', '.join(batt_meta))}")
+
+    thermal = system.get("thermal") if isinstance(system.get("thermal"), dict) else {}
+    cpu_speed_limit = thermal.get("cpu_speed_limit")
+    if _is_finite_number(cpu_speed_limit):
+        therm_str = f"CPU speed limit {int(round(float(cpu_speed_limit)))}%"
+        if thermal.get("thermal_throttling") is True:
+            therm_str += " [THROTTLED]"
+        print(f"  • Thermal:           {therm_str}")
+
+    sec_posture = (
+        system.get("security_posture")
+        if isinstance(system.get("security_posture"), dict)
+        else {}
+    )
+    sec_parts = [
+        f"{label}={sec_posture[key]}"
+        for key, label in _SECURITY_POSTURE_LABELS
+        if sec_posture.get(key) is not None
+    ]
+    if sec_parts:
+        print(f"  • Security:          {_sanitize_display_text(', '.join(sec_parts))}")
+
     print(f"  • System Uptime:     {uptime_info.get('formatted', 'Unknown')}")
 
     # 2. Top Active Applications
@@ -1926,9 +2073,11 @@ def render_report(
     if perf_findings:
         for i, f in enumerate(perf_findings, 1):
             sev = str(f.get("severity", "info")).upper()
+            ftag = _format_finding_type_tag(f.get("finding_type"))
+            tag_prefix = f" {ftag}" if ftag else ""
             title = _sanitize_display_text(f.get("title", ""))
             reason = f.get("reason", "")
-            print(f"  {i}. [{sev}] {title}")
+            print(f"  {i}. [{sev}]{tag_prefix} {title}")
             print(f"     Why: {reason}")
             print()
     else:
@@ -2077,9 +2226,11 @@ def render_report(
     if sec_findings:
         for i, s in enumerate(sec_findings, 1):
             sev = str(s.get("severity", "info")).upper()
+            ftag = _format_finding_type_tag(s.get("finding_type"))
+            tag_prefix = f" {ftag}" if ftag else ""
             title = _sanitize_display_text(s.get("title", ""))
             reason = s.get("reason", "")
-            print(f"  {i}. [{sev}] {title}")
+            print(f"  {i}. [{sev}]{tag_prefix} {title}")
             print(f"     Detail: {reason}")
             print()
     else:

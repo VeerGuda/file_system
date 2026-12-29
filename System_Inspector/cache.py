@@ -5,13 +5,14 @@ Selective, symlink-safe atomic metadata cache and batched directory sizing helpe
 for read-only system collectors.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import stat
 import subprocess
 import tempfile
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 CACHE_VERSION = 1
 _CACHE_IO_LOCK = threading.Lock()
@@ -308,14 +309,8 @@ def set_cached_signature(
     }
 
 
-def batch_dir_sizes_du(parent_dir: str, timeout: float = 20.0) -> Dict[str, int]:
-    """
-    Measure physical disk usage of parent_dir and all direct children in a single
-    `du -k -d 1` invocation. Returns `{norm_path: bytes}`, or `{}` safely on error.
-    """
-    if not parent_dir or not isinstance(parent_dir, str) or not os.path.isdir(parent_dir):
-        return {}
-
+def _single_du_depth1(parent_dir: str, timeout: float = 20.0) -> Dict[str, int]:
+    """Run a single `du -k -d 1 <parent_dir>` and parse `{norm_path: bytes}`."""
     try:
         res = subprocess.run(
             ["du", "-k", "-d", "1", parent_dir],
@@ -344,4 +339,97 @@ def batch_dir_sizes_du(parent_dir: str, timeout: float = 20.0) -> Dict[str, int]
             continue
         sizes[os.path.normpath(raw_path)] = kb * 1024
 
+    return sizes
+
+
+def _measure_single_dir_du(child_path: str, timeout: float) -> Tuple[str, Optional[int]]:
+    """Measure one non-symlink child directory via `du -sk` with shell=False."""
+    try:
+        res = subprocess.run(
+            ["du", "-sk", child_path],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return child_path, None
+
+    if not res.stdout:
+        return child_path, None
+    first_line = res.stdout.splitlines()[0]
+    parts = first_line.split("\t", 1) if "\t" in first_line else first_line.split(None, 1)
+    if not parts:
+        return child_path, None
+    try:
+        kb = int(parts[0].strip())
+    except ValueError:
+        return child_path, None
+    if kb < 0:
+        return child_path, None
+    return child_path, kb * 1024
+
+
+def batch_dir_sizes_du(
+    parent_dir: str,
+    timeout: float = 20.0,
+    max_workers: int = 1,
+) -> Dict[str, int]:
+    """
+    Measure physical disk usage of parent_dir and all direct children.
+    When max_workers <= 1, uses a single `du -k -d 1` invocation.
+    When max_workers > 1, fans out bounded parallel `du -sk` across immediate
+    non-symlink subdirectories and measures direct files via st_blocks.
+    Returns `{norm_path: bytes}`, or `{}` safely on error.
+    """
+    if not parent_dir or not isinstance(parent_dir, str) or not os.path.isdir(parent_dir):
+        return {}
+
+    if not max_workers or max_workers <= 1:
+        return _single_du_depth1(parent_dir, timeout=timeout)
+
+    norm_parent = os.path.normpath(parent_dir)
+    child_dirs: List[str] = []
+    sizes: Dict[str, int] = {}
+    direct_file_bytes = 0
+
+    try:
+        with os.scandir(parent_dir) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    norm_child = os.path.normpath(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        child_dirs.append(norm_child)
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        blocks = getattr(st, "st_blocks", 0)
+                        sz = blocks * 512 if blocks > 0 else st.st_size
+                        sizes[norm_child] = sz
+                        direct_file_bytes += sz
+                except OSError:
+                    continue
+    except OSError:
+        return _single_du_depth1(parent_dir, timeout=timeout)
+
+    if len(child_dirs) <= 1:
+        return _single_du_depth1(parent_dir, timeout=timeout)
+
+    worker_count = min(int(max_workers), 4)
+    total_child_bytes = 0
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [
+            pool.submit(_measure_single_dir_du, child_path, timeout)
+            for child_path in child_dirs
+        ]
+        for fut in futures:
+            child_path, sz = fut.result()
+            if sz is not None:
+                sizes[child_path] = sz
+                total_child_bytes += sz
+
+    sizes[norm_parent] = total_child_bytes + direct_file_bytes
     return sizes

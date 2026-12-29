@@ -13,6 +13,7 @@ SEVERITY_ORDER = {
 
 VALID_CATEGORIES = {"performance", "cleanup", "security", "startup"}
 VALID_SEVERITIES = {"high", "medium", "low", "info"}
+VALID_FINDING_TYPES = frozenset({"observation", "suspected_cause", "confirmed_problem"})
 
 
 def create_recommendation(
@@ -25,7 +26,8 @@ def create_recommendation(
     target=None,
     action=None,
     reclaimable_bytes=0,
-    reversible=True
+    reversible=True,
+    finding_type="observation"
 ):
     """
     Creates a standardized recommendation dictionary.
@@ -41,12 +43,18 @@ def create_recommendation(
         action (str, optional): Recommended safe action (e.g. 'move_to_trash', 'review_file').
         reclaimable_bytes (int): Estimated disk space that could be freed.
         reversible (bool): Whether the recommended action can be undone.
+        finding_type (str): Epistemic level: 'observation', 'suspected_cause', or 'confirmed_problem'.
 
     Returns:
         dict: Standardized recommendation object.
     """
     cat = category.lower() if category.lower() in VALID_CATEGORIES else "cleanup"
     sev = severity.lower() if severity.lower() in VALID_SEVERITIES else "info"
+    ftype = (
+        finding_type.lower()
+        if isinstance(finding_type, str) and finding_type.lower() in VALID_FINDING_TYPES
+        else "observation"
+    )
 
     reclaimable_mb = round(reclaimable_bytes / (1024 ** 2), 2) if reclaimable_bytes > 0 else 0.0
     reclaimable_gb = round(reclaimable_bytes / (1024 ** 3), 2) if reclaimable_bytes > 0 else 0.0
@@ -55,6 +63,7 @@ def create_recommendation(
         "id": rec_id,
         "category": cat,
         "severity": sev,
+        "finding_type": ftype,
         "title": title,
         "reason": reason,
         "description": description or reason,
@@ -89,3 +98,8 @@ def filter_by_category(recommendations, category):
 def filter_by_severity(recommendations, severity):
     """Filters recommendations by severity."""
     return [r for r in recommendations if r["severity"] == severity]
+
+
+def filter_by_finding_type(recommendations, finding_type):
+    """Filters recommendations by epistemic finding type."""
+    return [r for r in recommendations if r.get("finding_type") == finding_type]

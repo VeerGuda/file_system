@@ -143,6 +143,7 @@ class ActionResult:
     new_path: Optional[str] = None
     reversible: bool = True
     error: Optional[str] = None
+    actual_recovered_bytes: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -156,4 +157,5 @@ class ActionResult:
             "new_path": self.new_path,
             "reversible": self.reversible,
             "error": self.error,
+            "actual_recovered_bytes": self.actual_recovered_bytes,
         }

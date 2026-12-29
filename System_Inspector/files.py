@@ -4,6 +4,8 @@ import inspect
 import os
 import subprocess
 
+from System_Inspector.cache import batch_dir_sizes_du
+
 
 def _accepts_kwarg(func, kwarg_name):
     """Return True if func accepts kwarg_name (safe for 0-arg test stubs)."""
@@ -68,7 +70,7 @@ def get_dir_size_fast_du(path):
     return get_physical_size(path)
 
 
-def scan_user_caches(min_mb=5, size_cache=None):
+def scan_user_caches(min_mb=5, size_cache=None, max_workers=1):
     """
     Scans ~/Library/Caches to identify space consumed by application cache folders.
     Returns a list of cache entries larger than min_mb.
@@ -104,10 +106,31 @@ def scan_user_caches(min_mb=5, size_cache=None):
                     })
         return total_bytes, sorted(cache_entries, key=lambda x: x["size_mb"], reverse=True)
 
+    if max_workers and max_workers > 1:
+        measured = batch_dir_sizes_du(caches_dir, timeout=20.0, max_workers=max_workers)
+        if size_cache is not None:
+            size_cache.update(measured)
+        total_bytes = measured.get(norm_caches_dir, 0)
+        for norm_p, sz_bytes in measured.items():
+            if norm_p == norm_caches_dir:
+                continue
+            if os.path.dirname(norm_p) != norm_caches_dir:
+                continue
+            sz_mb = sz_bytes / (1024 ** 2)
+            if sz_mb >= min_mb:
+                cache_entries.append({
+                    "name": os.path.basename(norm_p),
+                    "path": norm_p,
+                    "size_mb": round(sz_mb, 2),
+                    "size_bytes": sz_bytes
+                })
+        return total_bytes, sorted(cache_entries, key=lambda x: x["size_mb"], reverse=True)
+
     try:
         # Measure top-level cache entries using du
         res = subprocess.run(
             ["du", "-k", "-d", "1", caches_dir],
+            shell=False,
             capture_output=True,
             text=True,
             timeout=20
@@ -388,10 +411,12 @@ def get_file_cleanup_snapshot(mode="deep", size_cache=None, max_workers=1):
     large_scan_dirs = [os.path.join(home, "Downloads")] if mode == "quick" else None
 
     def _run_caches_then_dev():
+        cache_kwargs = {}
         if _accepts_kwarg(scan_user_caches, "size_cache"):
-            c_bytes, c_entries = scan_user_caches(size_cache=shared_sizes)
-        else:
-            c_bytes, c_entries = scan_user_caches()
+            cache_kwargs["size_cache"] = shared_sizes
+        if _accepts_kwarg(scan_user_caches, "max_workers"):
+            cache_kwargs["max_workers"] = max_workers or 1
+        c_bytes, c_entries = scan_user_caches(**cache_kwargs)
 
         if _accepts_kwarg(scan_developer_caches, "size_cache"):
             d_bytes, d_entries = scan_developer_caches(size_cache=shared_sizes)

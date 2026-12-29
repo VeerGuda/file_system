@@ -27,6 +27,7 @@ def analyze_orphaned_startup_entries(snapshot):
                 rec_id=f"sec-orphaned-startup-{label.lower().replace('.', '-')}",
                 category="startup",
                 severity=severity,
+                finding_type="suspected_cause",
                 title=f"Orphaned Startup Configuration: {label}",
                 reason=reason,
                 target=plist_path,
@@ -80,12 +81,14 @@ def analyze_unsigned_background_services(snapshot):
             status_text = "actively running" if is_running else "registered"
             if _is_homebrew_service(label, exec_path):
                 severity = "info"
+                finding_type = "observation"
                 reason = (
                     f"Homebrew-managed startup service '{label}' is {status_text} from '{exec_path}'. "
                     "Homebrew-installed binaries are commonly ad-hoc signed or unsigned by default."
                 )
             else:
                 severity = "medium" if is_running else "low"
+                finding_type = "suspected_cause"
                 reason = (
                     f"Startup service '{label}' is {status_text} from '{exec_path}', but its binary lacks a verified "
                     "Apple or Developer ID code signature."
@@ -94,6 +97,7 @@ def analyze_unsigned_background_services(snapshot):
                 rec_id=f"sec-unsigned-startup-{label.lower().replace('.', '-')}",
                 category="security",
                 severity=severity,
+                finding_type=finding_type,
                 title=f"Unverified Startup Service: {label}",
                 reason=reason,
                 target=exec_path or label,
@@ -120,11 +124,16 @@ def analyze_unsigned_applications(snapshot):
         path = app.get("path")
 
         if "Unsigned" in dev or "Unknown" in dev:
-            reason = f"Application '{name}' at '{path}' is not signed with a recognized Developer ID certificate."
+            reason = (
+                f"Application '{name}' at '{path}' is not signed with a recognized Developer ID certificate. "
+                "Unsigned apps are common for open-source or locally built software and are contextual — "
+                "not proof of a security issue."
+            )
             findings.append(create_recommendation(
                 rec_id=f"sec-unsigned-app-{name.lower().replace(' ', '-')}",
                 category="security",
                 severity="low",
+                finding_type="observation",
                 title=f"Unverified Application Signature: {name}",
                 reason=reason,
                 target=path,
@@ -154,6 +163,7 @@ def analyze_unusual_executable_paths(snapshot):
                     rec_id=f"sec-suspicious-path-{label.lower().replace('.', '-')}",
                     category="security",
                     severity="high",
+                    finding_type="suspected_cause",
                     title=f"Startup Service in Temporary Path: {label}",
                     reason=(
                         f"Startup entry '{label}' executes from a temporary location '{exec_path}'. "
@@ -188,6 +198,7 @@ def analyze_rosetta_translation(snapshot):
                 rec_id=f"sec-rosetta-intel-{name.lower().replace(' ', '-')}",
                 category="performance",
                 severity="info",
+                finding_type="observation",
                 title=f"Legacy Intel Architecture: {name}",
                 reason=reason,
                 target=path,
@@ -198,12 +209,95 @@ def analyze_rosetta_translation(snapshot):
     return findings
 
 
+def analyze_os_security_posture(snapshot):
+    """
+    Evaluates read-only OS security controls (SIP, Gatekeeper, FileVault, Firewall)
+    captured in snapshot['system']['security_posture'].
+    """
+    posture = snapshot.get("system", {}).get("security_posture")
+    if not isinstance(posture, dict) or not posture:
+        return []
+
+    def _norm(key):
+        val = posture.get(key)
+        return val.lower() if isinstance(val, str) else None
+
+    findings = []
+
+    if _norm("sip") == "disabled":
+        findings.append(create_recommendation(
+            rec_id="sec-os-sip-disabled",
+            category="security",
+            severity="high",
+            finding_type="confirmed_problem",
+            title="System Integrity Protection (SIP) is Disabled",
+            reason=(
+                "macOS System Integrity Protection (SIP) is currently disabled, "
+                "leaving protected system files and processes modifiable."
+            ),
+            target="macOS SIP",
+            action="review_os_security_posture",
+            reversible=True
+        ))
+
+    if _norm("gatekeeper") == "disabled":
+        findings.append(create_recommendation(
+            rec_id="sec-os-gatekeeper-disabled",
+            category="security",
+            severity="high",
+            finding_type="confirmed_problem",
+            title="Gatekeeper App Verification is Disabled",
+            reason=(
+                "macOS Gatekeeper assessment is disabled, allowing unverified applications "
+                "to run without developer signature checks."
+            ),
+            target="macOS Gatekeeper",
+            action="review_os_security_posture",
+            reversible=True
+        ))
+
+    if _norm("filevault") == "off":
+        findings.append(create_recommendation(
+            rec_id="sec-os-filevault-off",
+            category="security",
+            severity="medium",
+            finding_type="suspected_cause",
+            title="FileVault Disk Encryption is Off",
+            reason=(
+                "FileVault full-disk encryption is turned off, leaving local data "
+                "unencrypted if the device is lost or stolen."
+            ),
+            target="macOS FileVault",
+            action="review_os_security_posture",
+            reversible=True
+        ))
+
+    if _norm("firewall") == "disabled":
+        findings.append(create_recommendation(
+            rec_id="sec-os-firewall-disabled",
+            category="security",
+            severity="low",
+            finding_type="observation",
+            title="macOS Application Firewall is Disabled",
+            reason=(
+                "The built-in macOS Application Firewall is currently disabled. "
+                "Enabling it can help restrict unsolicited incoming network connections."
+            ),
+            target="macOS Firewall",
+            action="review_os_security_posture",
+            reversible=True
+        ))
+
+    return findings
+
+
 def analyze_security(snapshot):
     """
     Main entry point for security and configuration integrity analysis.
     Consumes snapshot data and returns prioritized security/audit recommendations.
     """
     findings = []
+    findings.extend(analyze_os_security_posture(snapshot))
     findings.extend(analyze_orphaned_startup_entries(snapshot))
     findings.extend(analyze_unusual_executable_paths(snapshot))
     findings.extend(analyze_unsigned_background_services(snapshot))

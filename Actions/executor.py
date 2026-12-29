@@ -89,6 +89,15 @@ def _short_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
+def _measure_volume_free_bytes(path: str) -> Optional[int]:
+    """Read-only helper returning available bytes on the volume containing `path`, or None."""
+    try:
+        st = os.statvfs(path)
+        return int(st.f_bavail * st.f_frsize)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def _coerce_and_truncate(raw: Any, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
     if raw is None:
         return ""
@@ -576,8 +585,9 @@ def _execute_move_to_trash(
         new_path=dest_path,
         reversible=True,
         error=None,
+        actual_recovered_bytes=0,
     )
-    meta: Dict[str, Any] = {}
+    meta: Dict[str, Any] = {"actual_recovered_bytes": 0}
     if action.description:
         meta["reason"] = action.description
     return result, meta
@@ -648,10 +658,12 @@ def _execute_quarantine_file(
         new_path=dest_path,
         reversible=True,
         error=None,
+        actual_recovered_bytes=0,
     )
     meta = {
         "quarantine_meta_path": meta_path,
         "reason": reason,
+        "actual_recovered_bytes": 0,
     }
     return result, meta
 
@@ -685,8 +697,9 @@ def _execute_clear_cache(
         new_path=dest_path,
         reversible=True,
         error=None,
+        actual_recovered_bytes=0,
     )
-    meta: Dict[str, Any] = {}
+    meta: Dict[str, Any] = {"actual_recovered_bytes": 0}
     if action.description:
         meta["reason"] = action.description
     return result, meta
@@ -739,10 +752,12 @@ def _execute_disable_startup(
         new_path=disabled_path,
         reversible=True,
         error=None,
+        actual_recovered_bytes=0,
     )
     meta: Dict[str, Any] = {
         "new_path": disabled_path,
         "backup_path": backup_path,
+        "actual_recovered_bytes": 0,
     }
     if action.description:
         meta["reason"] = action.description
@@ -766,8 +781,11 @@ def _execute_native_cleanup(
         )
 
     cmd = _validate_native_command(recipe.native_cleanup_command)
+    _, home_resolved = _resolve_home_roots(home_dir)
     runner = native_runner if native_runner is not None else _run_allowlisted_native_command
+    free_before = _measure_volume_free_bytes(home_resolved)
     rc, stdout, stderr = runner(cmd)
+    free_after = _measure_volume_free_bytes(home_resolved)
 
     is_virtual = _is_virtual_vendor_target(action, recipe=recipe)
     original_path = None if is_virtual else _resolve_target_path(action.target, home_dir)
@@ -786,6 +804,10 @@ def _execute_native_cleanup(
         message = f"Vendor-native cleanup '{cmd_display}' failed (exit code {rc})"
         error = detail[:1000]
 
+    actual_recovered_bytes: Optional[int] = None
+    if success and isinstance(free_before, int) and isinstance(free_after, int):
+        actual_recovered_bytes = max(0, free_after - free_before)
+
     result = ActionResult(
         success=success,
         dry_run=False,
@@ -797,11 +819,16 @@ def _execute_native_cleanup(
         new_path=None,
         reversible=False,
         error=error,
+        actual_recovered_bytes=actual_recovered_bytes,
     )
     meta: Dict[str, Any] = {
         "native_cleanup_id": recipe.id,
         "returncode": rc if is_valid_rc else None,
+        "actual_recovered_bytes": actual_recovered_bytes,
     }
+    if actual_recovered_bytes is not None:
+        meta["disk_free_bytes_before"] = free_before
+        meta["disk_free_bytes_after"] = free_after
     if action.description:
         meta["reason"] = action.description
     return result, meta

@@ -1726,3 +1726,177 @@ def test_cli_milestone4_conflicting_flags_return_1_without_scanning(
     assert payload["error"]
 
 
+# ===========================================================================
+# Step 1 Report Rendering: Section 1 Telemetry, None Omission & Finding Tags
+# ===========================================================================
+
+
+def test_render_report_section1_telemetry_and_epistemic_tags(capsys):
+    from models.recommendation import create_recommendation
+
+    snap = F.snapshot(
+        system=F.system_data(
+            cpu_percent=82.0,
+            cpu_sampling={
+                "current_percent": 82.0,
+                "samples": [78.0, 85.0, 82.0],
+                "avg_percent": 81.7,
+                "min_percent": 78.0,
+                "max_percent": 85.0,
+                "sample_count": 3,
+                "sustained_high": True,
+                "transient_spike": False,
+            },
+            memory={
+                "used_percent": 78.0,
+                "used_gb": 12.5,
+                "total_gb": 16.0,
+                "available_gb": 3.5,
+                "compressed_gb": 1.2,
+                "pressure_level": "warn",
+                "swap_used_mb": 512.0,
+                "swap_total_mb": 2048.0,
+            },
+            disk_io={"available": True, "mb_per_sec": 42.5, "tps": 310.0},
+            hardware={
+                "cpu_brand": "Apple M3 Pro",
+                "logical_cores": 12,
+                "physical_cores": 12,
+                "architecture": "arm64",
+            },
+            os_info={"os_name": "macOS", "os_version": "15.3.1", "os_build": "24D70"},
+            battery={
+                "battery_present": True,
+                "battery_percent": 84,
+                "power_source": "AC Power",
+                "charging_state": "charging",
+            },
+            thermal={"cpu_speed_limit": 60, "thermal_throttling": True},
+            security_posture={
+                "sip": "enabled",
+                "filevault": "on",
+                "gatekeeper": "enabled",
+                "firewall": "disabled",
+            },
+        )
+    )
+    perf_findings = [
+        create_recommendation(
+            "p1", "performance", "high", "Sustained CPU", "Sustained high CPU",
+            finding_type="confirmed_problem",
+        ),
+        create_recommendation(
+            "p2", "performance", "medium", "Moderate Memory", "Memory warn",
+            finding_type="suspected_cause",
+        ),
+        create_recommendation(
+            "p3", "performance", "low", "Extended Uptime", "Up 40 days",
+            finding_type="observation",
+        ),
+    ]
+    sec_findings = [
+        create_recommendation(
+            "s1", "security", "high", "SIP Disabled", "SIP is off",
+            finding_type="confirmed_problem",
+        ),
+        create_recommendation(
+            "s2", "security", "medium", "FileVault Off", "FV is off",
+            finding_type="suspected_cause",
+        ),
+        create_recommendation(
+            "s3", "security", "low", "Firewall Off", "FW is off",
+            finding_type="observation",
+        ),
+    ]
+
+    cli.render_report(snap, perf_findings, [], sec_findings)
+    out = capsys.readouterr().out
+
+    # Section 1 telemetry lines
+    assert "Hardware & OS:" in out
+    assert "macOS 15.3.1 (24D70) on Apple M3 Pro (12 cores)" in out
+    assert "82.0% (avg 81.7%, range 78.0–85.0% across 3 samples) [sustained]" in out
+    assert "Memory Status:" in out
+    assert "Pressure: warn | Swap: 512.0 / 2048.0 MB" in out
+    assert "Disk I/O:" in out
+    assert "42.5 MB/s (310 tps)" in out
+    assert "Battery:" in out
+    assert "84% (charging, AC Power)" in out
+    assert "Thermal:" in out
+    assert "CPU speed limit 60% [THROTTLED]" in out
+    assert "Security:" in out
+    assert "SIP=enabled" in out
+    assert "Firewall=disabled" in out
+
+    # Sections 5 & 7 epistemic finding tags
+    assert "[HIGH] [CONFIRMED] Sustained CPU" in out
+    assert "[MEDIUM] [SUSPECTED] Moderate Memory" in out
+    assert "[LOW] [OBSERVATION] Extended Uptime" in out
+    assert "[HIGH] [CONFIRMED] SIP Disabled" in out
+    assert "[MEDIUM] [SUSPECTED] FileVault Off" in out
+    assert "[LOW] [OBSERVATION] Firewall Off" in out
+
+
+def test_render_report_omits_none_telemetry_fields(capsys):
+    snap = F.snapshot(
+        system=F.system_data(
+            cpu_percent=15.0,
+            cpu_sampling={
+                "current_percent": None,
+                "samples": [],
+                "avg_percent": None,
+                "min_percent": None,
+                "max_percent": None,
+                "sample_count": 0,
+                "sustained_high": False,
+                "transient_spike": False,
+            },
+            memory={
+                "used_percent": 40.0,
+                "used_gb": 6.4,
+                "total_gb": 16.0,
+                "available_gb": 9.6,
+                "compressed_gb": 0.5,
+                "pressure_level": None,
+                "swap_used_mb": None,
+                "swap_total_mb": None,
+            },
+            disk_io={"available": False, "mb_per_sec": None, "tps": None},
+            hardware={
+                "cpu_brand": None,
+                "logical_cores": None,
+                "physical_cores": None,
+                "architecture": None,
+            },
+            os_info={"os_name": None, "os_version": None, "os_build": None},
+            battery={
+                "battery_present": False,
+                "battery_percent": None,
+                "power_source": "AC Power",
+                "charging_state": None,
+            },
+            thermal={"cpu_speed_limit": None, "thermal_throttling": None},
+            security_posture={
+                "sip": None,
+                "filevault": None,
+                "gatekeeper": None,
+                "firewall": None,
+            },
+        )
+    )
+
+    cli.render_report(snap, [], [], [])
+    out = capsys.readouterr().out
+    sec1 = out.split("2. ACTIVE RESOURCE-CONSUMING APPLICATIONS")[0]
+
+    assert "Hardware & OS:" not in sec1
+    assert "Memory Status:" not in sec1
+    assert "Disk I/O:" not in sec1
+    assert "Battery:" not in sec1
+    assert "Thermal:" not in sec1
+    assert "Security:" not in sec1
+    assert "None" not in sec1
+    assert "15.0%" in sec1
+
+
+

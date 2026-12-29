@@ -204,6 +204,21 @@ def build_application_inventory(installed_apps, grouped_running_apps, startup_en
     return unique_inventory
 
 
+def _accepts_kwarg(func: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if func explicitly accepts kwarg_name (safe for 0-arg test stubs)."""
+    try:
+        sig = inspect.signature(func)
+    except (ValueError, TypeError):
+        return False
+    param = sig.parameters.get(kwarg_name)
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return False
+
+
 def _call_collector(func: Callable[..., Any], **candidate_kwargs: Any) -> Any:
     """Invoke a collector passing only keyword arguments accepted by its signature."""
     try:
@@ -243,12 +258,16 @@ def _is_valid_size_entry(raw_path: Any, raw_size: Any) -> bool:
 def _populate_batch_dir_sizes_result(
     batch_fn: Callable[..., Any],
     directory: str,
+    max_workers: int = 1,
 ) -> Dict[str, int]:
     populated: Dict[str, int] = {}
     if not directory or not os.path.isdir(directory):
         return populated
     try:
-        result = batch_fn(directory)
+        if _accepts_kwarg(batch_fn, "max_workers"):
+            result = batch_fn(directory, max_workers=max_workers)
+        else:
+            result = batch_fn(directory)
     except Exception:
         return populated
 
@@ -309,6 +328,9 @@ def build_snapshot(
         raise ValueError("max_workers must be an integer")
 
     timestamp = datetime.datetime.now().isoformat()
+    effective_workers = max(1, max_workers)
+    sys_cpu_samples = 2 if mode == "quick" else 3
+    sys_include_io = mode != "quick"
 
     dir_sizes: Dict[str, int] = {}
     using_real_fs_collectors = (
@@ -332,13 +354,19 @@ def build_snapshot(
             if max_workers > 1 and len(existing_roots) > 1:
                 with ThreadPoolExecutor(max_workers=min(max_workers, len(existing_roots))) as pool:
                     for root_result in pool.map(
-                        lambda r: _populate_batch_dir_sizes_result(batch_fn, r),
+                        lambda r: _populate_batch_dir_sizes_result(
+                            batch_fn, r, max_workers=effective_workers
+                        ),
                         existing_roots,
                     ):
                         dir_sizes.update(root_result)
             else:
                 for root in existing_roots:
-                    dir_sizes.update(_populate_batch_dir_sizes_result(batch_fn, root))
+                    dir_sizes.update(
+                        _populate_batch_dir_sizes_result(
+                            batch_fn, root, max_workers=effective_workers
+                        )
+                    )
 
     if max_workers > 1:
         # Give concurrent collectors isolated copies of pre-populated dir_sizes to avoid dict races
@@ -346,7 +374,11 @@ def build_snapshot(
         software_dir_sizes = dict(dir_sizes)
 
         tasks = {
-            "system_stats": lambda: _call_collector(get_system_stats),
+            "system_stats": lambda: _call_collector(
+                get_system_stats,
+                cpu_samples=sys_cpu_samples,
+                include_io=sys_include_io,
+            ),
             "processes": lambda: _call_collector(get_processes),
             "startup": lambda: _call_collector(
                 get_startup_items,
@@ -360,7 +392,7 @@ def build_snapshot(
                 use_cache=use_cache,
                 home_dir=home_dir,
                 size_cache=files_dir_sizes,
-                max_workers=max_workers,
+                max_workers=effective_workers,
             ),
             "software": lambda: _call_collector(
                 get_installed_software,
@@ -392,7 +424,11 @@ def build_snapshot(
         dir_sizes.update(files_dir_sizes)
         dir_sizes.update(software_dir_sizes)
     else:
-        system_data = _call_collector(get_system_stats)
+        system_data = _call_collector(
+            get_system_stats,
+            cpu_samples=sys_cpu_samples,
+            include_io=sys_include_io,
+        )
         _notify_progress(progress_callback, "system_stats")
 
         processes_data = _call_collector(get_processes)
@@ -412,7 +448,7 @@ def build_snapshot(
             use_cache=use_cache,
             home_dir=home_dir,
             size_cache=dir_sizes,
-            max_workers=max_workers,
+            max_workers=effective_workers,
         )
         _harvest_files_dir_sizes(files_data, dir_sizes)
         _notify_progress(progress_callback, "files")

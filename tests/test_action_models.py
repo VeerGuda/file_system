@@ -438,6 +438,7 @@ def test_action_result_defaults_and_to_dict():
         "new_path": None,
         "reversible": True,
         "error": None,
+        "actual_recovered_bytes": None,
     }
     as_dict = res.to_dict()
     assert as_dict == expected

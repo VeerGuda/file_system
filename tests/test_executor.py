@@ -1185,3 +1185,172 @@ def test_parent_directory_toctou_symlink_swap_fails_closed_leaving_documents_unt
     assert len(history) == 1
     assert history[0]["action_id"] == "act-toctou-swap"
     assert history[0]["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# actual_recovered_bytes tracking
+# ---------------------------------------------------------------------------
+
+
+def test_reversible_same_volume_moves_report_zero_actual_recovered_bytes(isolated_home):
+    # 1. move_to_trash
+    dl_file = isolated_home / "Downloads" / "installer.dmg"
+    dl_file.parent.mkdir(parents=True, exist_ok=True)
+    dl_file.write_bytes(b"dmg-bytes")
+    res_trash = execute_action(
+        _make_action(id="act-rec-trash", action_type="move_to_trash", target=str(dl_file)),
+        dry_run=False,
+        home_dir=str(isolated_home),
+    )
+    assert res_trash.success is True
+    assert res_trash.actual_recovered_bytes == 0
+
+    # 2. quarantine_file
+    q_file = isolated_home / "Downloads" / "suspect.pkg"
+    q_file.write_bytes(b"pkg-bytes")
+    res_quar = execute_action(
+        _make_action(id="act-rec-quar", action_type="quarantine_file", target=str(q_file)),
+        dry_run=False,
+        home_dir=str(isolated_home),
+    )
+    assert res_quar.success is True
+    assert res_quar.actual_recovered_bytes == 0
+
+    # 3. clear_cache
+    cache_dir = isolated_home / "Library" / "Caches" / "com.example.app"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "data.bin").write_bytes(b"cache-bytes")
+    res_cache = execute_action(
+        _make_action(id="act-rec-cache", action_type="clear_cache", target=str(cache_dir)),
+        dry_run=False,
+        home_dir=str(isolated_home),
+    )
+    assert res_cache.success is True
+    assert res_cache.actual_recovered_bytes == 0
+
+    # 4. disable_startup
+    plist = isolated_home / "Library" / "LaunchAgents" / "com.example.agent.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text("<plist></plist>", encoding="utf-8")
+    res_startup = execute_action(
+        _make_action(id="act-rec-startup", action_type="disable_startup", target=str(plist)),
+        dry_run=False,
+        home_dir=str(isolated_home),
+    )
+    assert res_startup.success is True
+    assert res_startup.actual_recovered_bytes == 0
+
+    history = load_history(home_dir=str(isolated_home))
+    assert len(history) == 4
+    for entry in history:
+        assert entry["metadata"]["actual_recovered_bytes"] == 0
+
+
+def test_native_cleanup_actual_recovered_bytes_delta_clamping_failure_and_statvfs_error(
+    isolated_home, monkeypatch
+):
+    from types import SimpleNamespace
+
+    # 1. Positive delta on rc == 0 -> exact delta + before/after recorded in history metadata
+    vfs_seq = iter([
+        SimpleNamespace(f_bavail=1000, f_frsize=4096),   # before = 4,096,000
+        SimpleNamespace(f_bavail=1500, f_frsize=4096),   # after  = 6,144,000 (+2,048,000)
+    ])
+    monkeypatch.setattr(executor_mod.os, "statvfs", lambda path: next(vfs_seq))
+
+    res_pos = execute_action(
+        _make_action(
+            id="act-native-pos",
+            action_type="native_cleanup",
+            target="docker://build_cache",
+            reversible=False,
+            metadata={"native_cleanup_id": "docker_build_cache"},
+        ),
+        dry_run=False,
+        home_dir=str(isolated_home),
+        native_runner=lambda cmd: (0, "reclaimed", ""),
+    )
+    assert res_pos.success is True
+    assert res_pos.actual_recovered_bytes == 2_048_000
+
+    # 2. Negative delta (concurrent write reduced free space) -> clamped to 0
+    vfs_neg = iter([
+        SimpleNamespace(f_bavail=2000, f_frsize=4096),   # before = 8,192,000
+        SimpleNamespace(f_bavail=1800, f_frsize=4096),   # after  = 7,372,800
+    ])
+    monkeypatch.setattr(executor_mod.os, "statvfs", lambda path: next(vfs_neg))
+
+    res_neg = execute_action(
+        _make_action(
+            id="act-native-neg",
+            action_type="native_cleanup",
+            target="docker://build_cache",
+            reversible=False,
+            metadata={"native_cleanup_id": "docker_build_cache"},
+        ),
+        dry_run=False,
+        home_dir=str(isolated_home),
+        native_runner=lambda cmd: (0, "ok", ""),
+    )
+    assert res_neg.success is True
+    assert res_neg.actual_recovered_bytes == 0
+
+    # 3. Non-zero exit code -> actual_recovered_bytes is None
+    vfs_fail = iter([
+        SimpleNamespace(f_bavail=1000, f_frsize=4096),
+        SimpleNamespace(f_bavail=1200, f_frsize=4096),
+    ])
+    monkeypatch.setattr(executor_mod.os, "statvfs", lambda path: next(vfs_fail))
+
+    res_fail = execute_action(
+        _make_action(
+            id="act-native-fail-rec",
+            action_type="native_cleanup",
+            target="docker://build_cache",
+            reversible=False,
+            metadata={"native_cleanup_id": "docker_build_cache"},
+        ),
+        dry_run=False,
+        home_dir=str(isolated_home),
+        native_runner=lambda cmd: (1, "", "boom"),
+    )
+    assert res_fail.success is False
+    assert res_fail.actual_recovered_bytes is None
+
+    # 4. statvfs raises OSError -> success True, actual_recovered_bytes None
+    def fail_statvfs(path):
+        raise OSError("statvfs unavailable")
+
+    monkeypatch.setattr(executor_mod.os, "statvfs", fail_statvfs)
+
+    res_stat_err = execute_action(
+        _make_action(
+            id="act-native-statvfs-err",
+            action_type="native_cleanup",
+            target="docker://build_cache",
+            reversible=False,
+            metadata={"native_cleanup_id": "docker_build_cache"},
+        ),
+        dry_run=False,
+        home_dir=str(isolated_home),
+        native_runner=lambda cmd: (0, "ok", ""),
+    )
+    assert res_stat_err.success is True
+    assert res_stat_err.actual_recovered_bytes is None
+
+    history = {h["action_id"]: h for h in load_history(home_dir=str(isolated_home))}
+    assert history["act-native-pos"]["metadata"]["actual_recovered_bytes"] == 2_048_000
+    assert history["act-native-pos"]["metadata"]["disk_free_bytes_before"] == 4_096_000
+    assert history["act-native-pos"]["metadata"]["disk_free_bytes_after"] == 6_144_000
+
+    assert history["act-native-neg"]["metadata"]["actual_recovered_bytes"] == 0
+    assert history["act-native-neg"]["metadata"]["disk_free_bytes_before"] == 8_192_000
+    assert history["act-native-neg"]["metadata"]["disk_free_bytes_after"] == 7_372_800
+
+    assert history["act-native-fail-rec"]["metadata"]["actual_recovered_bytes"] is None
+    assert "disk_free_bytes_before" not in history["act-native-fail-rec"]["metadata"]
+    assert "disk_free_bytes_after" not in history["act-native-fail-rec"]["metadata"]
+
+    assert history["act-native-statvfs-err"]["metadata"]["actual_recovered_bytes"] is None
+    assert "disk_free_bytes_before" not in history["act-native-statvfs-err"]["metadata"]
+    assert "disk_free_bytes_after" not in history["act-native-statvfs-err"]["metadata"]

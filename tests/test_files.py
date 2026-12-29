@@ -1,8 +1,10 @@
 import os
+import subprocess
 import time
 
 import pytest
 
+from System_Inspector import cache as CH
 from System_Inspector import files as FL
 
 MB = 1024 ** 2
@@ -132,3 +134,89 @@ def test_scan_developer_caches_detects_only_above_threshold(fake_home, monkeypat
     assert total_bytes == 5 * MB
     assert [e["name"] for e in entries] == ["npm Cache"]
     assert entries[0]["size_mb"] == 5.0
+
+
+def test_batch_dir_sizes_du_parallel_parity_and_symlink_skipping(tmp_path):
+    parent = tmp_path / "caches"
+    dir_a = parent / "app_a"
+    dir_b = parent / "app_b"
+    make_file(dir_a / "f1.bin", 64 * 1024)
+    make_file(dir_b / "f2.bin", 128 * 1024)
+    make_file(parent / "direct.bin", 32 * 1024)
+
+    # Create symlinks including a directory loop back to parent and a symlink to dir_a
+    os.symlink(str(parent), str(parent / "loop_link"))
+    os.symlink(str(dir_a), str(parent / "alias_link"))
+
+    single = CH.batch_dir_sizes_du(str(parent), max_workers=1)
+    parallel = CH.batch_dir_sizes_du(str(parent), max_workers=4)
+
+    norm_parent = os.path.normpath(str(parent))
+    norm_a = os.path.normpath(str(dir_a))
+    norm_b = os.path.normpath(str(dir_b))
+
+    # Child directory sizes must match single-threaded du exactly
+    assert parallel[norm_a] == single[norm_a]
+    assert parallel[norm_b] == single[norm_b]
+    assert parallel[norm_a] >= 64 * 1024
+    assert parallel[norm_b] >= 128 * 1024
+    assert parallel[norm_parent] >= parallel[norm_a] + parallel[norm_b]
+
+    # Symlinks (including loop) must be skipped and never appear in results
+    assert os.path.normpath(str(parent / "loop_link")) not in parallel
+    assert os.path.normpath(str(parent / "alias_link")) not in parallel
+
+
+def test_batch_dir_sizes_du_parallel_handles_child_timeout_and_oserror(tmp_path, monkeypatch):
+    parent = tmp_path / "caches"
+    d_ok = parent / "ok_app"
+    d_timeout = parent / "slow_app"
+    d_oserr = parent / "err_app"
+    for d in (d_ok, d_timeout, d_oserr):
+        d.mkdir(parents=True)
+
+    def fake_run(cmd, **kwargs):
+        target = cmd[-1]
+        if target.endswith("slow_app"):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+        if target.endswith("err_app"):
+            raise OSError("permission denied")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=f"2048\t{target}\n", stderr=""
+        )
+
+    monkeypatch.setattr(CH.subprocess, "run", fake_run)
+
+    sizes = CH.batch_dir_sizes_du(str(parent), max_workers=4)
+    norm_parent = os.path.normpath(str(parent))
+    norm_ok = os.path.normpath(str(d_ok))
+    assert sizes[norm_ok] == 2048 * 1024
+    assert sizes[norm_parent] == 2048 * 1024
+    assert os.path.normpath(str(d_timeout)) not in sizes
+    assert os.path.normpath(str(d_oserr)) not in sizes
+
+
+def test_scan_user_caches_forwards_max_workers_to_batch_dir_sizes_du(fake_home, monkeypatch):
+    caches = fake_home / "Library" / "Caches"
+    caches.mkdir(parents=True)
+    captured = {}
+
+    def fake_batch(parent_dir, timeout=20.0, max_workers=1):
+        captured["parent_dir"] = parent_dir
+        captured["max_workers"] = max_workers
+        return {
+            os.path.normpath(str(caches)): 30 * MB,
+            os.path.normpath(str(caches / "com.big.app")): 20 * MB,
+            os.path.normpath(str(caches / "com.med.app")): 8 * MB,
+            os.path.normpath(str(caches / "com.tiny.app")): 1 * MB,
+        }
+
+    monkeypatch.setattr(FL, "batch_dir_sizes_du", fake_batch)
+
+    size_cache = {}
+    total_bytes, entries = FL.scan_user_caches(min_mb=5, size_cache=size_cache, max_workers=4)
+    assert captured["max_workers"] == 4
+    assert captured["parent_dir"] == str(caches)
+    assert total_bytes == 30 * MB
+    assert [e["name"] for e in entries] == ["com.big.app", "com.med.app"]
+    assert size_cache[os.path.normpath(str(caches))] == 30 * MB

@@ -139,3 +139,49 @@ def test_homebrew_unsigned_services_downgraded_to_info_while_traversal_and_spoof
         "sec-unsigned-startup-com-nonbrew-localbin",
     ):
         assert by_id[rec_id]["severity"] == "medium"
+
+
+def test_analyze_os_security_posture_findings_and_finding_types():
+    snap = F.snapshot(system=F.system_data(
+        security_posture={
+            "sip": "disabled",
+            "gatekeeper": "disabled",
+            "filevault": "off",
+            "firewall": "disabled",
+        }
+    ))
+    by_id = {r["id"]: r for r in SE.analyze_os_security_posture(snap)}
+    assert set(by_id) == {
+        "sec-os-sip-disabled",
+        "sec-os-gatekeeper-disabled",
+        "sec-os-filevault-off",
+        "sec-os-firewall-disabled",
+    }
+    assert (by_id["sec-os-sip-disabled"]["severity"], by_id["sec-os-sip-disabled"]["finding_type"]) == (
+        "high", "confirmed_problem"
+    )
+    assert (
+        by_id["sec-os-gatekeeper-disabled"]["severity"],
+        by_id["sec-os-gatekeeper-disabled"]["finding_type"],
+    ) == ("high", "confirmed_problem")
+    assert (by_id["sec-os-filevault-off"]["severity"], by_id["sec-os-filevault-off"]["finding_type"]) == (
+        "medium", "suspected_cause"
+    )
+    assert (
+        by_id["sec-os-firewall-disabled"]["severity"],
+        by_id["sec-os-firewall-disabled"]["finding_type"],
+    ) == ("low", "observation")
+
+
+def test_analyze_os_security_posture_healthy_absent_or_none_returns_empty():
+    assert SE.analyze_os_security_posture(F.snapshot()) == []
+    assert SE.analyze_os_security_posture(F.snapshot(system=F.system_data(security_posture=None))) == []
+    assert SE.analyze_os_security_posture(F.snapshot(system=F.system_data(security_posture={}))) == []
+    assert SE.analyze_os_security_posture(F.snapshot(system=F.system_data(
+        security_posture={
+            "sip": "enabled",
+            "gatekeeper": "enabled",
+            "filevault": "on",
+            "firewall": "enabled",
+        }
+    ))) == []

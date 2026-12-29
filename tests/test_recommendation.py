@@ -32,3 +32,36 @@ def test_filters():
     assert [r["id"] for r in R.filter_by_category(recs, "security")] == ["a", "c"]
     assert [r["id"] for r in R.filter_by_severity(recs, "high")] == ["b", "c"]
     assert R.filter_by_category(recs, "startup") == []
+
+
+def test_finding_type_constants_normalization_and_filter():
+    assert R.VALID_FINDING_TYPES == frozenset({"observation", "suspected_cause", "confirmed_problem"})
+
+    r_default = R.create_recommendation("d", "performance", "info", "t", "r")
+    assert r_default["finding_type"] == "observation"
+
+    r_upper = R.create_recommendation(
+        "u", "performance", "high", "t", "r", finding_type="CONFIRMED_PROBLEM"
+    )
+    assert r_upper["finding_type"] == "confirmed_problem"
+
+    r_suspected = R.create_recommendation(
+        "s", "security", "medium", "t", "r", finding_type="Suspected_Cause"
+    )
+    assert r_suspected["finding_type"] == "suspected_cause"
+
+    r_invalid = R.create_recommendation(
+        "i", "cleanup", "low", "t", "r", finding_type="definitely_bogus"
+    )
+    assert r_invalid["finding_type"] == "observation"
+
+    r_non_str = R.create_recommendation(
+        "n", "cleanup", "low", "t", "r", finding_type=None
+    )
+    assert r_non_str["finding_type"] == "observation"
+
+    recs = [r_default, r_upper, r_suspected, r_invalid]
+    assert [r["id"] for r in R.filter_by_finding_type(recs, "confirmed_problem")] == ["u"]
+    assert [r["id"] for r in R.filter_by_finding_type(recs, "suspected_cause")] == ["s"]
+    assert [r["id"] for r in R.filter_by_finding_type(recs, "observation")] == ["d", "i"]
+    assert R.filter_by_finding_type(recs, "unknown") == []
