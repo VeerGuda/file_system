@@ -1557,3 +1557,172 @@ def test_cli_milestone3_conflicting_flags_return_1_without_scanning(
     assert payload["success"] is False
     assert payload["error"]
 
+
+# ===========================================================================
+# Milestone 4 CLI: --duplicates, --dev-envs, --min-mb, --scan-dir & conflicts
+# ===========================================================================
+
+
+def test_cli_duplicates_text_and_json_skips_snapshot_and_zero_mutations(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "fake_home"
+    scan_dir = home / "Downloads"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    f1 = scan_dir / "copy1.bin"
+    f2 = scan_dir / "copy2.bin"
+    f1.write_bytes(b"D" * 2048)
+    f2.write_bytes(b"D" * 2048)
+    before_f1 = os.lstat(f1)
+    before_f2 = os.lstat(f2)
+
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan(*args, **kwargs):
+        raise AssertionError("build_snapshot must NOT be called by --duplicates")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    # Text mode
+    rc = cli.main(["--duplicates", "--min-mb", "0.001", "--scan-dir", str(scan_dir)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "=== Duplicate Files Report (Read-Only / Review Only) ===" in out
+    assert "Groups: 1 | Duplicate files: 2" in out
+    assert str(f1) in out
+    assert str(f2) in out
+
+    # JSON mode
+    rc_json = cli.main(["--duplicates", "--min-mb", "0.001", "--scan-dir", str(scan_dir), "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total_groups"] == 1
+    assert payload["total_duplicate_files"] == 2
+    assert payload["total_wasted_bytes"] == 2048
+
+    # Zero disk mutations
+    assert f1.exists() and os.lstat(f1).st_mtime == before_f1.st_mtime
+    assert f2.exists() and os.lstat(f2).st_mtime == before_f2.st_mtime
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+def test_cli_dev_envs_text_and_json_skips_snapshot_and_zero_mutations(tmp_path, monkeypatch, capsys):
+    import time
+
+    home = tmp_path / "fake_home"
+    proj = home / "Projects" / "stale-node"
+    (proj / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+    manifest = proj / "package.json"
+    artifact_file = proj / "node_modules" / "pkg" / "bundle.js"
+    manifest.write_bytes(b'{"name": "stale"}')
+    artifact_file.write_bytes(b"X" * 4096)
+
+    old_ts = time.time() - (120 * 86400)
+    os.utime(manifest, (old_ts, old_ts))
+    before_stat = os.lstat(artifact_file)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "get_processes", lambda: [])
+
+    def fail_scan(*args, **kwargs):
+        raise AssertionError("build_snapshot must NOT be called by --dev-envs")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    # Text mode
+    rc = cli.main(["--dev-envs", "--min-mb", "0.001", "--scan-dir", str(home / "Projects")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "ABANDONED DEVELOPMENT ENVIRONMENTS (READ-ONLY — REVIEW ONLY)" in out
+    assert str(proj / "node_modules") in out
+    assert "Tier: B (Review only)" in out
+
+    # JSON mode
+    rc_json = cli.main([
+        "--dev-envs",
+        "--min-mb",
+        "0.001",
+        "--scan-dir",
+        str(home / "Projects"),
+        "--json",
+    ])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] == 1
+    assert payload["total_reclaimable_bytes"] == 4096
+    assert payload["candidates"][0]["target"] == str(proj / "node_modules")
+    assert payload["candidates"][0]["safety_tier"] == "B"
+    assert payload["candidates"][0]["recommended_action"] == "review"
+
+    # Zero disk mutations
+    assert artifact_file.exists() and os.lstat(artifact_file).st_mtime == before_stat.st_mtime
+    assert not (home / ".Trash").exists()
+    assert not (home / ".file_cleanup").exists()
+
+
+@pytest.mark.parametrize("flag", ["--duplicates", "--dev-envs"])
+@pytest.mark.parametrize("bad_min_mb", ["-1", "nan"])
+def test_cli_invalid_min_mb_returns_1_without_scanning(
+    tmp_path, monkeypatch, capsys, flag, bad_min_mb
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "get_processes", lambda: [])
+    monkeypatch.setattr(
+        cli,
+        "build_snapshot",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no scan")),
+    )
+
+    rc = cli.main([flag, "--min-mb", bad_min_mb])
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+
+    rc_json = cli.main([flag, "--min-mb", bad_min_mb, "--json"])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert "--min-mb" in payload["error"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--duplicates", "--dev-envs"],
+        ["--duplicates", "--execute", "act-1"],
+        ["--duplicates", "--undo", "hist-1"],
+        ["--duplicates", "--undo-last"],
+        ["--duplicates", "--history"],
+        ["--duplicates", "--recovery"],
+        ["--duplicates", "--session", "sess-1"],
+        ["--dev-envs", "--execute", "act-1"],
+        ["--dev-envs", "--undo", "hist-1"],
+        ["--dev-envs", "--undo-last"],
+        ["--dev-envs", "--history"],
+        ["--dev-envs", "--recovery"],
+        ["--dev-envs", "--session", "sess-1"],
+    ],
+)
+def test_cli_milestone4_conflicting_flags_return_1_without_scanning(
+    tmp_path, monkeypatch, capsys, argv
+):
+    home = tmp_path / "fake_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def fail_scan(*args, **kwargs):
+        raise AssertionError("build_snapshot must NOT be called on conflicting CLI flags")
+
+    monkeypatch.setattr(cli, "build_snapshot", fail_scan)
+
+    rc = cli.main(argv)
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+
+    rc_json = cli.main([*argv, "--json"])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["success"] is False
+    assert payload["error"]
+
+

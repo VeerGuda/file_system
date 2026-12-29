@@ -24,6 +24,7 @@ import pytest
 import cleaners
 from Analysis.policy import PolicyConfig
 from cleaners import base as cleaners_base
+from cleaners import dev_tools as cleaners_dev_tools
 from cleaners import docker as cleaners_docker
 from cleaners import generic_macos as cleaners_macos
 from cleaners import homebrew as cleaners_homebrew
@@ -1519,6 +1520,14 @@ def test_cleaners_lazy_package_exports():
         "inspect_orphaned_app_support",
         "enrich_candidates_with_recipes",
         "build_preview_summary",
+        "inspect_xcode",
+        "inspect_uv",
+        "inspect_pnpm",
+        "inspect_yarn",
+        "inspect_gradle_maven",
+        "inspect_cargo",
+        "inspect_cocoapods",
+        "inspect_all_dev_tools",
     }
     assert set(cleaners.__all__) == expected_exports
 
@@ -1540,6 +1549,14 @@ def test_cleaners_lazy_package_exports():
     assert cleaners.inspect_orphaned_app_support is cleaners_macos.inspect_orphaned_app_support
     assert cleaners.enrich_candidates_with_recipes is cleaners_macos.enrich_candidates_with_recipes
     assert cleaners.build_preview_summary is cleaners_macos.build_preview_summary
+    assert cleaners.inspect_xcode is cleaners_dev_tools.inspect_xcode
+    assert cleaners.inspect_uv is cleaners_dev_tools.inspect_uv
+    assert cleaners.inspect_pnpm is cleaners_dev_tools.inspect_pnpm
+    assert cleaners.inspect_yarn is cleaners_dev_tools.inspect_yarn
+    assert cleaners.inspect_gradle_maven is cleaners_dev_tools.inspect_gradle_maven
+    assert cleaners.inspect_cargo is cleaners_dev_tools.inspect_cargo
+    assert cleaners.inspect_cocoapods is cleaners_dev_tools.inspect_cocoapods
+    assert cleaners.inspect_all_dev_tools is cleaners_dev_tools.inspect_all_dev_tools
 
     with pytest.raises(AttributeError):
         getattr(cleaners, "definitely_does_not_exist")

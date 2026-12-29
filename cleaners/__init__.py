@@ -32,6 +32,14 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "inspect_orphaned_app_support": ("cleaners.generic_macos", "inspect_orphaned_app_support"),
     "enrich_candidates_with_recipes": ("cleaners.generic_macos", "enrich_candidates_with_recipes"),
     "build_preview_summary": ("cleaners.generic_macos", "build_preview_summary"),
+    "inspect_xcode": ("cleaners.dev_tools", "inspect_xcode"),
+    "inspect_uv": ("cleaners.dev_tools", "inspect_uv"),
+    "inspect_pnpm": ("cleaners.dev_tools", "inspect_pnpm"),
+    "inspect_yarn": ("cleaners.dev_tools", "inspect_yarn"),
+    "inspect_gradle_maven": ("cleaners.dev_tools", "inspect_gradle_maven"),
+    "inspect_cargo": ("cleaners.dev_tools", "inspect_cargo"),
+    "inspect_cocoapods": ("cleaners.dev_tools", "inspect_cocoapods"),
+    "inspect_all_dev_tools": ("cleaners.dev_tools", "inspect_all_dev_tools"),
 }
 
 __all__ = [
@@ -54,6 +62,14 @@ __all__ = [
     "inspect_orphaned_app_support",
     "enrich_candidates_with_recipes",
     "build_preview_summary",
+    "inspect_xcode",
+    "inspect_uv",
+    "inspect_pnpm",
+    "inspect_yarn",
+    "inspect_gradle_maven",
+    "inspect_cargo",
+    "inspect_cocoapods",
+    "inspect_all_dev_tools",
 ]
 
 

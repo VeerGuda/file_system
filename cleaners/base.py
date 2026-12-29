@@ -44,6 +44,21 @@ ALLOWED_READONLY_COMMANDS: Dict[str, FrozenSet[Tuple[str, ...]]] = {
         ("cache", "info"),
         ("--version",),
     }),
+    "uv": frozenset({
+        ("cache", "dir"),
+        ("--version",),
+    }),
+    "pnpm": frozenset({
+        ("store", "path"),
+        ("--version",),
+    }),
+    "yarn": frozenset({
+        ("cache", "dir"),
+        ("--version",),
+    }),
+    "xcrun": frozenset({
+        ("simctl", "list", "devices", "unavailable", "--json"),
+    }),
 }
 
 FORBIDDEN_FLAGS: FrozenSet[str] = frozenset({

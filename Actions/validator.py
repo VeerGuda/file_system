@@ -45,12 +45,16 @@ EXECUTABLE_ACTION_TYPES = frozenset({
 
 ALLOWED_DEV_CACHE_HOME_SUBDIRS: Tuple[str, ...] = (
     "Library/Developer/Xcode/DerivedData",
-    "Library/Developer/Xcode/Archives",
     ".npm",
     ".local/share/pnpm",
     ".yarn/berry/cache",
     ".cache/uv",
     ".gradle/caches",
+    "Library/Caches/Yarn",
+    "Library/Caches/CocoaPods",
+    ".m2/repository",
+    ".cargo/registry/cache",
+    ".cargo/git/checkouts",
 )
 
 _VIRTUAL_VENDOR_TARGET_RE = re.compile(r"^([a-z][a-z0-9+.-]*)://([a-z0-9._-]+)$", re.IGNORECASE)

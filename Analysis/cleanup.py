@@ -25,6 +25,7 @@ from Analysis.policy import (
 )
 from Analysis.scoring import score_and_rank_candidates
 from cleaners.base import CommandOutput, run_readonly_probe
+from cleaners.dev_tools import inspect_all_dev_tools
 from cleaners.docker import inspect_docker
 from cleaners.generic_macos import (
     build_preview_summary,
@@ -396,6 +397,8 @@ def _candidate_precedence(candidate: CleanupCandidate, origin: str) -> int:
         or candidate.target_type == "vendor_resource"
     ):
         return 40
+    if origin == "dev_tools":
+        return 38
     if candidate.category == "device_backup":
         return 35 if origin == "local_inspection" else 30
     if origin == "local_inspection":
@@ -575,40 +578,50 @@ def analyze_cleanup_intelligence(
 
     if include_vendor_probes:
         runner = probe_runner or run_readonly_probe
-        vendor_tasks: Sequence[Tuple[str, Callable[[], List[CleanupCandidate]]]] = (
-            ("homebrew", lambda: inspect_homebrew(
+        vendor_tasks: Sequence[Tuple[str, str, Callable[[], List[CleanupCandidate]]]] = (
+            ("homebrew", "vendor", lambda: inspect_homebrew(
                 home_dir=home_dir,
                 probe_runner=runner,
                 precomputed_sizes=shared_sizes,
             )),
-            ("npm", lambda: inspect_npm(
+            ("npm", "vendor", lambda: inspect_npm(
                 home_dir=home_dir,
                 probe_runner=runner,
                 precomputed_sizes=shared_sizes,
             )),
-            ("pip", lambda: inspect_pip(
+            ("pip", "vendor", lambda: inspect_pip(
                 home_dir=home_dir,
                 probe_runner=runner,
                 precomputed_sizes=shared_sizes,
             )),
-            ("docker", lambda: inspect_docker(probe_runner=runner)),
+            ("docker", "vendor", lambda: inspect_docker(probe_runner=runner)),
+            ("dev_tools", "dev_tools", lambda: inspect_all_dev_tools(
+                snapshot=safe_snapshot,
+                home_dir=home_dir,
+                probe_runner=runner,
+                precomputed_sizes=shared_sizes,
+            )),
         )
 
         if max_workers > 1:
-            worker_count = min(max_workers, 4)
+            worker_count = min(max_workers, len(vendor_tasks))
             vendor_results: Dict[str, List[CleanupCandidate]] = {}
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 future_map = {
-                    name: executor.submit(fn) for name, fn in vendor_tasks
+                    name: executor.submit(fn) for name, _, fn in vendor_tasks
                 }
-                for name, _ in vendor_tasks:
+                for name, _, _ in vendor_tasks:
                     vendor_results[name] = future_map[name].result()
-            ordered_vendor_lists = [vendor_results[name] for name, _ in vendor_tasks]
+            ordered_vendor_lists = [
+                (origin, vendor_results[name]) for name, origin, _ in vendor_tasks
+            ]
         else:
-            ordered_vendor_lists = [fn() for _, fn in vendor_tasks]
+            ordered_vendor_lists = [
+                (origin, fn()) for _, origin, fn in vendor_tasks
+            ]
 
-        for vendor_cands in ordered_vendor_lists:
-            tagged_candidates.extend(("vendor", cand) for cand in vendor_cands)
+        for origin, vendor_cands in ordered_vendor_lists:
+            tagged_candidates.extend((origin, cand) for cand in vendor_cands)
 
     if include_local_inspections:
         tagged_candidates.extend(

@@ -39,6 +39,14 @@ EXPECTED_RECIPE_IDS = frozenset({
     "macos_downloads_installers",
     "macos_trash",
     "macos_device_backups",
+    "xcode_derived_data",
+    "xcode_archives",
+    "uv_cache",
+    "pnpm_store",
+    "yarn_cache",
+    "gradle_maven_cache",
+    "cargo_cache",
+    "cocoapods_cache",
 })
 
 
@@ -68,12 +76,12 @@ def _valid_recipe_kwargs(**overrides):
 # ---------------------------------------------------------------------------
 
 
-def test_builtin_recipes_exact_ten_ids_and_lookup_helpers():
+def test_builtin_recipes_exact_eighteen_ids_and_lookup_helpers():
     assert set(RECIPES.keys()) == EXPECTED_RECIPE_IDS
-    assert len(RECIPES) == 10
+    assert len(RECIPES) == 18
 
     listed = list_recipes()
-    assert len(listed) == 10
+    assert len(listed) == 18
     assert {r.id for r in listed} == EXPECTED_RECIPE_IDS
 
     for recipe_id in EXPECTED_RECIPE_IDS:

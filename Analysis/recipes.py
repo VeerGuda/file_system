@@ -437,6 +437,217 @@ RECIPES: Dict[str, CleanupRecipe] = {
         preview_command=None,
         native_cleanup_command=None,
     ),
+    "xcode_derived_data": CleanupRecipe(
+        id="xcode_derived_data",
+        source="Xcode",
+        category="developer_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=True,
+        preferred_action="clear_cache",
+        documentation="https://developer.apple.com/documentation/xcode",
+        disposable_rationale=(
+            "Xcode DerivedData stores intermediate build products, Swift/Clang indexes, "
+            "and build logs that Xcode regenerates automatically on the next build. "
+            "Clearing it while Xcode is closed is safe and only increases the next build time."
+        ),
+        exclusions=(
+            "Project source code and Git repositories",
+            "Xcode Signing and Provisioning Profiles",
+            "Xcode Archives (.xcarchive) and dSYM symbols",
+            "CoreSimulator user data and installed simulator runtimes",
+        ),
+        detection={
+            "base_paths": ["~/Library/Developer/Xcode/DerivedData"],
+        },
+        preview_command=None,
+        native_cleanup_command=None,
+    ),
+    "xcode_archives": CleanupRecipe(
+        id="xcode_archives",
+        source="Xcode",
+        category="developer_cache",
+        safety_tier="B",
+        reconstructible=False,
+        risk=0.45,
+        requires_app_stopped=True,
+        preferred_action="review",
+        documentation="https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases",
+        disposable_rationale=(
+            "Xcode Archives store packaged .xcarchive app builds and dSYM debug symbols "
+            "generated for TestFlight or App Store distribution. Because exact build "
+            "artifacts and dSYMs may be required for crash symbolication and cannot be "
+            "automatically reconstructed, archives require explicit user review."
+        ),
+        exclusions=(
+            "Active or submitted app builds in Xcode Archives",
+            "dSYM symbol bundles needed for production crash symbolication",
+        ),
+        detection={
+            "base_paths": ["~/Library/Developer/Xcode/Archives"],
+        },
+        preview_command=None,
+        native_cleanup_command=None,
+    ),
+    "uv_cache": CleanupRecipe(
+        id="uv_cache",
+        source="uv",
+        category="vendor_managed_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=False,
+        preferred_action="native_cleanup",
+        documentation="https://docs.astral.sh/uv/concepts/cache/",
+        disposable_rationale=(
+            "uv's global package and wheel cache is reconstructible from configured "
+            "Python package indexes. Official uv documentation provides 'uv cache prune' "
+            "to remove unreachable cache entries safely without disturbing active environments."
+        ),
+        exclusions=(
+            "Active .venv virtual environments",
+            "pyproject.toml and uv.lock project files",
+        ),
+        detection={
+            "executable": "uv",
+            "cache_path_command": ["uv", "cache", "dir"],
+            "default_path": "~/.cache/uv",
+        },
+        preview_command=("uv", "cache", "dir"),
+        native_cleanup_command=("uv", "cache", "prune"),
+    ),
+    "pnpm_store": CleanupRecipe(
+        id="pnpm_store",
+        source="pnpm",
+        category="vendor_managed_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=False,
+        preferred_action="native_cleanup",
+        documentation="https://pnpm.io/cli/store#prune",
+        disposable_rationale=(
+            "pnpm's content-addressable store caches downloaded package files shared across "
+            "projects and is reconstructible from the npm registry. Running 'pnpm store prune' "
+            "removes only unreferenced packages while leaving linked project dependencies intact."
+        ),
+        exclusions=(
+            "Packages currently referenced by any project node_modules",
+            "Project pnpm-lock.yaml lockfiles",
+        ),
+        detection={
+            "executable": "pnpm",
+            "cache_path_command": ["pnpm", "store", "path"],
+            "default_path": "~/.local/share/pnpm",
+        },
+        preview_command=("pnpm", "store", "path"),
+        native_cleanup_command=("pnpm", "store", "prune"),
+    ),
+    "yarn_cache": CleanupRecipe(
+        id="yarn_cache",
+        source="Yarn",
+        category="developer_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=False,
+        preferred_action="clear_cache",
+        documentation="https://yarnpkg.com/cli/cache/clean",
+        disposable_rationale=(
+            "Yarn's local package cache stores downloaded tarballs and archives that "
+            "can be re-fetched from package registries on subsequent installs."
+        ),
+        exclusions=(
+            "Project yarn.lock files",
+            "Project .yarnrc.yml configuration files",
+            "Project node_modules directories",
+        ),
+        detection={
+            "executable": "yarn",
+            "cache_path_command": ["yarn", "cache", "dir"],
+            "fallback_paths": ["~/.yarn/berry/cache", "~/Library/Caches/Yarn"],
+        },
+        preview_command=("yarn", "cache", "dir"),
+        native_cleanup_command=None,
+    ),
+    "gradle_maven_cache": CleanupRecipe(
+        id="gradle_maven_cache",
+        source="Gradle/Maven",
+        category="developer_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.15,
+        requires_app_stopped=False,
+        preferred_action="clear_cache",
+        documentation="https://docs.gradle.org/current/userguide/directory_layout.html",
+        disposable_rationale=(
+            "Gradle caches (~/.gradle/caches) and Maven local repository artifacts "
+            "(~/.m2/repository) store downloaded dependencies and build caches that "
+            "Gradle and Maven automatically re-download on future builds."
+        ),
+        exclusions=(
+            "~/.gradle/gradle.properties and ~/.gradle/init.d",
+            "~/.m2/settings.xml",
+            "Project source code and build scripts",
+        ),
+        detection={
+            "base_paths": ["~/.gradle/caches", "~/.m2/repository"],
+        },
+        preview_command=None,
+        native_cleanup_command=None,
+    ),
+    "cargo_cache": CleanupRecipe(
+        id="cargo_cache",
+        source="Cargo",
+        category="developer_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.15,
+        requires_app_stopped=False,
+        preferred_action="clear_cache",
+        documentation="https://doc.rust-lang.org/cargo/guide/cargo-home.html",
+        disposable_rationale=(
+            "Cargo's crate archive cache (~/.cargo/registry/cache) and git checkouts "
+            "(~/.cargo/git/checkouts) are reconstructible from crates.io and configured "
+            "git repositories during subsequent Cargo builds."
+        ),
+        exclusions=(
+            "~/.cargo/bin installed executables",
+            "~/.cargo/credentials and ~/.cargo/credentials.toml",
+            "~/.cargo/config.toml",
+            "Project Cargo.toml and Cargo.lock files",
+        ),
+        detection={
+            "base_paths": ["~/.cargo/registry/cache", "~/.cargo/git/checkouts"],
+        },
+        preview_command=None,
+        native_cleanup_command=None,
+    ),
+    "cocoapods_cache": CleanupRecipe(
+        id="cocoapods_cache",
+        source="CocoaPods",
+        category="developer_cache",
+        safety_tier="A",
+        reconstructible=True,
+        risk=0.12,
+        requires_app_stopped=False,
+        preferred_action="clear_cache",
+        documentation="https://guides.cocoapods.org/terminal/commands.html#pod_cache_clean",
+        disposable_rationale=(
+            "CocoaPods caches downloaded pod specs and archives under ~/Library/Caches/CocoaPods, "
+            "which are automatically re-downloaded on future 'pod install' runs."
+        ),
+        exclusions=(
+            "Project Pods/ directories",
+            "Project Podfile and Podfile.lock files",
+        ),
+        detection={
+            "base_paths": ["~/Library/Caches/CocoaPods"],
+        },
+        preview_command=None,
+        native_cleanup_command=None,
+    ),
 }
 
 
@@ -531,6 +742,84 @@ def match_recipe_for_candidate(candidate: CleanupCandidate) -> Optional[CleanupR
             return RECIPES["docker_volumes"]
         if candidate.recommended_action == "native_cleanup":
             return RECIPES["docker_build_cache"]
+
+    if is_cache_or_vendor and (
+        "/library/developer/xcode/deriveddata" in target_l
+        or target_trimmed.endswith("/xcode/deriveddata")
+        or (source_l == "xcode" and ("deriveddata" in target_l or "derived-data" in id_l or "derived_data" in id_l))
+    ):
+        return RECIPES["xcode_derived_data"]
+
+    if is_cache_or_vendor and (
+        "/library/developer/xcode/archives" in target_l
+        or target_trimmed.endswith("/xcode/archives")
+        or (source_l == "xcode" and ("archives" in target_l or "archive" in id_l))
+    ):
+        return RECIPES["xcode_archives"]
+
+    if is_cache_or_vendor and (
+        source_l == "uv"
+        or source_l.startswith("uv ")
+        or target_l.startswith("uv:")
+        or target_trimmed.endswith("/.cache/uv")
+        or "/.cache/uv/" in target_l
+        or target_trimmed.endswith("/library/caches/uv")
+        or "/library/caches/uv/" in target_l
+    ):
+        return RECIPES["uv_cache"]
+
+    if is_cache_or_vendor and (
+        source_l == "pnpm"
+        or source_l.startswith("pnpm ")
+        or target_l.startswith("pnpm:")
+        or target_trimmed.endswith("/.local/share/pnpm")
+        or "/.local/share/pnpm/" in target_l
+        or target_trimmed.endswith("/pnpm/store")
+        or "/pnpm/store/" in target_l
+        or target_trimmed.endswith("/library/pnpm/store")
+        or "/library/pnpm/store/" in target_l
+    ):
+        return RECIPES["pnpm_store"]
+
+    if is_cache_or_vendor and (
+        source_l == "yarn"
+        or source_l.startswith("yarn ")
+        or target_l.startswith("yarn:")
+        or target_trimmed.endswith("/.yarn/berry/cache")
+        or "/.yarn/berry/cache/" in target_l
+        or target_trimmed.endswith("/library/caches/yarn")
+        or "/library/caches/yarn/" in target_l
+        or target_trimmed.endswith("/.cache/yarn")
+        or "/.cache/yarn/" in target_l
+    ):
+        return RECIPES["yarn_cache"]
+
+    if is_cache_or_vendor and (
+        source_l in ("gradle", "maven", "gradle/maven")
+        or target_trimmed.endswith("/.gradle/caches")
+        or "/.gradle/caches/" in target_l
+        or target_trimmed.endswith("/.m2/repository")
+        or "/.m2/repository/" in target_l
+    ):
+        return RECIPES["gradle_maven_cache"]
+
+    if is_cache_or_vendor and (
+        source_l == "cargo"
+        or source_l.startswith("cargo ")
+        or target_trimmed.endswith("/.cargo/registry/cache")
+        or "/.cargo/registry/cache/" in target_l
+        or target_trimmed.endswith("/.cargo/git/checkouts")
+        or "/.cargo/git/checkouts/" in target_l
+    ):
+        return RECIPES["cargo_cache"]
+
+    if is_cache_or_vendor and (
+        source_l == "cocoapods"
+        or source_l.startswith("cocoapods ")
+        or target_trimmed.endswith("/library/caches/cocoapods")
+        or "/library/caches/cocoapods/" in target_l
+    ):
+        return RECIPES["cocoapods_cache"]
 
     # 3. macOS categories
     if candidate.category == "device_backup":

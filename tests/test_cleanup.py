@@ -221,9 +221,9 @@ def test_cleanup_intelligence_mocked_vendor_probes_and_previews(tmp_path):
         now=datetime.datetime(2026, 12, 14),
     )
 
-    # Confirm mocked probe_runner was invoked for brew, npm, pip3, and docker
+    # Confirm mocked probe_runner was invoked for brew, npm, pip3, docker, and dev_tools probes
     probed_exes = {exe for exe, _ in calls}
-    assert probed_exes == {"brew", "npm", "pip3", "docker"}
+    assert probed_exes == {"brew", "npm", "pip3", "docker", "uv", "pnpm", "yarn", "xcrun"}
 
     actionable_ids = {c.id for c in result["actionable"]}
     review_ids = {c.id for c in result["review"]}
@@ -317,6 +317,71 @@ def test_cleanup_intelligence_vendor_dedup_supersedes_generic_caches(tmp_path):
     assert by_canonical[pip_key][0].category == "vendor_managed_cache"
     assert by_canonical[pip_key][0].recommended_action == "native_cleanup"
     assert by_canonical[pip_key][0].native_cleanup_id == "pip_cache_purge"
+
+
+def test_cleanup_intelligence_dev_tools_dedup_supersedes_generic_developer_caches(tmp_path):
+    derived_data = tmp_path / "Library" / "Developer" / "Xcode" / "DerivedData"
+    cargo_cache = tmp_path / ".cargo" / "registry" / "cache"
+    gradle_caches = tmp_path / ".gradle" / "caches"
+    uv_cache = tmp_path / ".cache" / "uv"
+    _make_sized_file(derived_data / "App-abc" / "build.o", 120 * MB)
+    _make_sized_file(cargo_cache / "crate.crate", 80 * MB)
+    _make_sized_file(gradle_caches / "modules-2.bin", 90 * MB)
+    _make_sized_file(uv_cache / "wheels.bin", 40 * MB)
+
+    def runner(executable, args):
+        args_tuple = tuple(args)
+        if executable == "uv" and args_tuple == ("cache", "dir"):
+            return _cmd_out("uv", args_tuple, stdout=f"{uv_cache}\n")
+        return _cmd_out(executable, args_tuple, not_found=True)
+
+    snap = {
+        "system": F.system_data(),
+        "files": {
+            "developer_caches": [
+                {"name": "Xcode DerivedData", "path": "~/Library/Developer/Xcode/DerivedData", "size_bytes": 120 * MB},
+                {"name": "Cargo Registry Cache", "path": str(cargo_cache), "size_bytes": 80 * MB},
+                {"name": "Gradle Caches", "path": "~/.gradle/caches", "size_bytes": 90 * MB},
+                {"name": "uv Cache", "path": str(uv_cache), "size_bytes": 40 * MB},
+            ],
+        },
+    }
+
+    result = CL.analyze_cleanup_intelligence(
+        snap,
+        home_dir=str(tmp_path),
+        include_vendor_probes=True,
+        include_local_inspections=False,
+        probe_runner=runner,
+        now=datetime.datetime(2026, 12, 14),
+    )
+
+    by_canonical = {}
+    for c in result["all_scored"]:
+        key = CL._canonical_target_key(c.target, home_dir=str(tmp_path))
+        by_canonical.setdefault(key, []).append(c)
+
+    dd_key = CL._canonical_target_key(str(derived_data), home_dir=str(tmp_path))
+    cargo_key = CL._canonical_target_key(str(cargo_cache), home_dir=str(tmp_path))
+    gradle_key = CL._canonical_target_key(str(gradle_caches), home_dir=str(tmp_path))
+    uv_key = CL._canonical_target_key(str(uv_cache), home_dir=str(tmp_path))
+
+    assert len(by_canonical[dd_key]) == 1
+    assert by_canonical[dd_key][0].id == "dev-xcode-derived-data"
+    assert by_canonical[dd_key][0].source == "Xcode"
+
+    assert len(by_canonical[cargo_key]) == 1
+    assert by_canonical[cargo_key][0].id == "dev-cargo-registry-cache"
+    assert by_canonical[cargo_key][0].source == "Cargo"
+
+    assert len(by_canonical[gradle_key]) == 1
+    assert by_canonical[gradle_key][0].id == "dev-gradle-caches"
+    assert by_canonical[gradle_key][0].source == "Gradle/Maven"
+
+    assert len(by_canonical[uv_key]) == 1
+    assert by_canonical[uv_key][0].id == "vendor-uv-cache"
+    assert by_canonical[uv_key][0].recommended_action == "native_cleanup"
+    assert by_canonical[uv_key][0].native_cleanup_id == "uv_cache"
 
 
 def test_cleanup_intelligence_device_backup_supersedes_app_support(tmp_path):

@@ -49,10 +49,17 @@ from Analysis.cleanup import (
     analyze_cleanup,
     analyze_cleanup_intelligence,
 )
+from Analysis.dev_environments import scan_abandoned_dev_environments
+from Analysis.duplicates import (
+    DEFAULT_MIN_DUPLICATE_BYTES,
+    find_duplicate_files,
+    format_duplicates_report,
+)
 from Analysis.performance import analyze_performance
 from Analysis.policy import DEFAULT_POLICY, PolicyConfig
 from Analysis.recipes import get_recipe
 from Analysis.security import analyze_security
+from System_Inspector.processes import get_processes
 from models.recommendation import sort_recommendations
 from models.scan_session import (
     ScanSession,
@@ -90,6 +97,9 @@ _INFORMATIONAL_DEFAULT_LIMIT = 5
 _BLOCKED_DEFAULT_LIMIT = 5
 _EVIDENCE_DEFAULT_LIMIT = 3
 _HISTORY_DEFAULT_LIMIT = 20
+_DUPLICATES_DEFAULT_LIMIT = 20
+_DEV_ENVS_DEFAULT_LIMIT = 10
+_DEFAULT_DEV_ENV_MIN_BYTES = 100 * 1024 * 1024
 
 _INTERNAL_EVIDENCE_PREFIXES: Tuple[str, ...] = (
     "Score summary:",
@@ -394,6 +404,43 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Display read-only recovery & undo-retained storage summary across Trash, "
             "quarantine, cache backups, and startup backups (supports --json; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
+        "--duplicates",
+        action="store_true",
+        help=(
+            "Run staged read-only duplicate file detection (review-only; supports --json, "
+            "--all, --min-mb, and --scan-dir; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
+        "--dev-envs",
+        action="store_true",
+        help=(
+            "Scan for abandoned local development environments such as node_modules, .venv, "
+            "and target/build/dist (read-only, review-only; supports --json, --all, --min-mb, "
+            "and --scan-dir; skips full system scan)"
+        ),
+    )
+    parser.add_argument(
+        "--min-mb",
+        metavar="FLOAT",
+        type=float,
+        default=None,
+        help=(
+            "Minimum size threshold in MB for --duplicates (default: 10 MB) "
+            "or --dev-envs (default: 100 MB)"
+        ),
+    )
+    parser.add_argument(
+        "--scan-dir",
+        metavar="PATH",
+        action="append",
+        default=None,
+        help=(
+            "Scope --duplicates or --dev-envs to specific directory path(s) "
+            "(repeatable)"
         ),
     )
     parser.add_argument(
@@ -914,6 +961,144 @@ def handle_recovery_command(
     else:
         print(format_recovery_report(summary))
     return 1 if summary.get("errors") else 0
+
+
+def _resolve_min_mb_bytes(
+    min_mb: Optional[float],
+    default_bytes: int,
+) -> Tuple[Optional[int], Optional[str]]:
+    if min_mb is None:
+        return default_bytes, None
+    if (
+        isinstance(min_mb, bool)
+        or not isinstance(min_mb, (int, float))
+        or not math.isfinite(float(min_mb))
+        or float(min_mb) < 0.0
+    ):
+        return None, "--min-mb must be a non-negative finite number."
+    return int(round(float(min_mb) * (1024 ** 2))), None
+
+
+def handle_duplicates_command(
+    scan_dirs: Optional[Sequence[str]] = None,
+    min_mb: Optional[float] = None,
+    as_json: bool = False,
+    home_dir: Optional[str] = None,
+    show_all: bool = False,
+) -> int:
+    """Strictly read-only handler for `--duplicates`. Never runs a full system scan."""
+    min_size_bytes, err = _resolve_min_mb_bytes(min_mb, DEFAULT_MIN_DUPLICATE_BYTES)
+    if err is not None or min_size_bytes is None:
+        _emit_cli_error(err or "Invalid --min-mb value.", as_json=as_json)
+        return 1
+
+    report = find_duplicate_files(
+        scan_dirs=scan_dirs,
+        home_dir=home_dir,
+        min_size_bytes=min_size_bytes,
+    )
+
+    if as_json:
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+
+    groups = report.get("groups", [])
+    if not show_all and len(groups) > _DUPLICATES_DEFAULT_LIMIT:
+        truncated_report = dict(report)
+        truncated_report["groups"] = groups[:_DUPLICATES_DEFAULT_LIMIT]
+        print(format_duplicates_report(truncated_report))
+        print(
+            f"... and {len(groups) - _DUPLICATES_DEFAULT_LIMIT} more duplicate group(s) "
+            "(use --all to view all)"
+        )
+    else:
+        print(format_duplicates_report(report))
+    return 0
+
+
+def handle_dev_envs_command(
+    scan_dirs: Optional[Sequence[str]] = None,
+    min_mb: Optional[float] = None,
+    as_json: bool = False,
+    show_all: bool = False,
+    home_dir: Optional[str] = None,
+) -> int:
+    """
+    Strictly read-only handler for `--dev-envs`. Skips full system scan and
+    only collects lightweight live processes for active-project blocker checks.
+    """
+    min_size_bytes, err = _resolve_min_mb_bytes(min_mb, _DEFAULT_DEV_ENV_MIN_BYTES)
+    if err is not None or min_size_bytes is None:
+        _emit_cli_error(err or "Invalid --min-mb value.", as_json=as_json)
+        return 1
+
+    try:
+        live_processes = get_processes()
+        if not isinstance(live_processes, list):
+            live_processes = []
+    except Exception:
+        live_processes = []
+
+    candidates = scan_abandoned_dev_environments(
+        scan_dirs=scan_dirs,
+        snapshot={"processes": live_processes},
+        home_dir=home_dir,
+        min_size_bytes=min_size_bytes,
+    )
+    total_reclaim_bytes = sum(c.estimated_reclaim_bytes for c in candidates)
+
+    if as_json:
+        payload = {
+            "count": len(candidates),
+            "total_reclaimable_bytes": total_reclaim_bytes,
+            "scan_dirs": list(scan_dirs) if scan_dirs is not None else None,
+            "min_size_bytes": min_size_bytes,
+            "candidates": [c.to_dict() for c in candidates],
+        }
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    print_header("ABANDONED DEVELOPMENT ENVIRONMENTS (READ-ONLY — REVIEW ONLY)")
+    if not candidates:
+        print("  No abandoned development environments found matching criteria.")
+        return 0
+
+    print(
+        f"  Found: {len(candidates)} review-only artifact(s) | "
+        f"Potential reclaim: {format_bytes(total_reclaim_bytes)}\n"
+    )
+
+    limit = len(candidates) if show_all else _DEV_ENVS_DEFAULT_LIMIT
+    for idx, cand in enumerate(candidates[:limit], 1):
+        label = _format_candidate_label(cand)
+        age_str = f"{cand.age_days} day(s)" if cand.age_days is not None else "Unknown"
+        print(f"  {idx}. {label}")
+        print(
+            f"     Size:    {format_bytes(cand.size_bytes)}  |  "
+            f"Inactive: {age_str}  |  Tier: {cand.safety_tier} (Review only)"
+        )
+        print(f"     Target:  {cand.target}")
+        if cand.blockers:
+            print("     Blockers:")
+            for blocker in cand.blockers:
+                print(f"       - {blocker}")
+        ev_items = cand.evidence if show_all else cand.evidence[:_EVIDENCE_DEFAULT_LIMIT]
+        if ev_items:
+            print("     Evidence:")
+            for note in ev_items:
+                print(f"       - {note}")
+        print()
+
+    if len(candidates) > limit:
+        print(
+            f"  ... and {len(candidates) - limit} more artifact(s) "
+            "(use --all to view all)"
+        )
+    print(
+        "  Note: Review-only report (0 files modified). Source code, project configs, "
+        ".env files, and local databases are never targeted."
+    )
+    return 0
 
 
 def _persist_scan_session(
@@ -1914,6 +2099,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_undo_last = bool(args.undo_last)
     has_history = bool(args.history)
     has_recovery = bool(args.recovery)
+    has_duplicates = bool(args.duplicates)
+    has_dev_envs = bool(args.dev_envs)
     has_session = args.session is not None
 
     # Refuse conflicting scan mode or invalid worker flags cleanly.
@@ -1960,12 +2147,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             as_json=args.json,
         )
         return 1
-    if has_session and (has_history or has_recovery or has_undo or has_undo_last):
+    if has_duplicates and (
+        has_execute or has_undo or has_undo_last or has_history or has_recovery or has_dev_envs
+    ):
         _emit_cli_error(
-            "Cannot combine --session with --history, --recovery, --undo, or --undo-last.",
+            "Cannot combine --duplicates with --execute, --undo, --undo-last, "
+            "--history, --recovery, or --dev-envs.",
             as_json=args.json,
         )
         return 1
+    if has_dev_envs and (
+        has_execute or has_undo or has_undo_last or has_history or has_recovery
+    ):
+        _emit_cli_error(
+            "Cannot combine --dev-envs with --execute, --undo, --undo-last, "
+            "--history, or --recovery.",
+            as_json=args.json,
+        )
+        return 1
+    if has_session and (
+        has_history or has_recovery or has_undo or has_undo_last or has_duplicates or has_dev_envs
+    ):
+        _emit_cli_error(
+            "Cannot combine --session with --history, --recovery, --undo, --undo-last, "
+            "--duplicates, or --dev-envs.",
+            as_json=args.json,
+        )
+        return 1
+
+    # Read-only duplicate file detection (skips full system scan).
+    if has_duplicates:
+        return handle_duplicates_command(
+            scan_dirs=args.scan_dir,
+            min_mb=args.min_mb,
+            as_json=args.json,
+            show_all=args.all,
+        )
+
+    # Read-only abandoned development environments scan (skips full system scan).
+    if has_dev_envs:
+        return handle_dev_envs_command(
+            scan_dirs=args.scan_dir,
+            min_mb=args.min_mb,
+            as_json=args.json,
+            show_all=args.all,
+        )
 
     # Read-only history view (skips full system scan).
     if has_history:

@@ -60,6 +60,8 @@ ALLOWED_NATIVE_CLEANUP_COMMANDS: FrozenSet[Tuple[str, ...]] = frozenset({
     ("pip3", "cache", "purge"),
     ("pip", "cache", "purge"),
     ("docker", "builder", "prune"),
+    ("uv", "cache", "prune"),
+    ("pnpm", "store", "prune"),
 })
 
 _FORBIDDEN_SHORT_FLAGS = frozenset(
