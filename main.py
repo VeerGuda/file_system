@@ -634,6 +634,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip recording scan summary and maintenance metrics to ~/.file_cleanup/telemetry.db",
     )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch the interactive terminal interface (requires textual).",
+    )
     return parser
 
 
@@ -2862,6 +2867,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     has_app = args.app is not None
     has_trends = bool(args.trends)
     has_session = args.session is not None
+    has_tui = bool(args.tui)
 
     # Refuse conflicting scan mode or invalid worker flags cleanly.
     if args.quick and args.deep:
@@ -2989,6 +2995,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             as_json=args.json,
         )
         return 1
+
+    if has_tui and (
+        has_execute
+        or has_undo
+        or has_undo_last
+        or has_history
+        or has_recovery
+        or has_trends
+        or has_apps
+        or has_app
+        or has_duplicates
+        or has_dev_envs
+        or args.json
+    ):
+        _emit_cli_error(
+            "Cannot combine --tui with --execute, --undo, --undo-last, --history, "
+            "--recovery, --trends, --apps, --app, --duplicates, --dev-envs, or --json.",
+            as_json=args.json,
+        )
+        return 1
+
+    # Interactive Textual TUI (lazy import so CLI works even without textual installed).
+    if has_tui:
+        try:
+            from ui.tui import launch_tui
+        except ImportError:
+            sys.stderr.write(
+                "Interactive TUI requires 'textual'. Install with: pip install textual\n"
+            )
+            return 1
+        launch_tui(
+            initial_session_id=args.session,
+            initial_mode="deep" if args.deep else "quick",
+            include_vendor_probes=not args.no_vendor_probes,
+            record_telemetry=not args.no_telemetry,
+            auto_scan=False,
+        )
+        return 0
 
     # Read-only local telemetry trends (skips full system scan).
     if has_trends:
